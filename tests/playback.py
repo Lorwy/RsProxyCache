@@ -103,6 +103,15 @@ class Origin(http.server.BaseHTTPRequestHandler):
                     self.wfile.flush()
                     state.release_range.wait(state.body_pause_seconds)
                     start = middle
+                if requested and requested == state.hold_body_range:
+                    # Send the whole range, then keep the response open so the
+                    # proxy cannot learn that the origin body has ended.
+                    written = self.wfile.write(data[start:end])
+                    self.wfile.flush()
+                    with state.transfer_lock:
+                        state.transfers.append((self.path, requested, written))
+                    state.release_range.wait(5)
+                    return
                 stop = (start + end) // 2 if state.truncate else end
                 written = self.wfile.write(data[start:stop])
                 with state.transfer_lock:
@@ -139,6 +148,7 @@ class PlaybackTests(unittest.TestCase):
         origin.delay = 0
         origin.block_range = origin.block_path = None
         origin.pause_body_range = None
+        origin.hold_body_range = None
         origin.body_pause_seconds = 5
         origin.release_range = threading.Event()
         self.source = f"http://127.0.0.1:{origin.server_port}"
@@ -231,6 +241,58 @@ class PlaybackTests(unittest.TestCase):
             self.assertEqual(published.read_bytes(), self.origin.data)
         finally:
             self.origin.release_range.set()
+
+    def leave_before_final_bytes(self, path):
+        """Receives the response head of a range whose body the origin sends in full
+        and then keeps open, and closes the connection without reading the body."""
+        self.origin.unsized = {path}
+        self.origin.hold_body_range = "bytes=0-99"
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
+            conn.request("GET", "/v1/" + self.source + path, headers={"Range": "bytes=0-99"})
+            response = conn.getresponse()
+            self.assertEqual(response.status, 206)
+            # The proxy has received the whole range and is holding its final bytes.
+            deadline = time.monotonic() + 3
+            while not self.transfers() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.1)
+        self.origin.hold_body_range = None
+
+    def await_no_stage(self, timeout=8):
+        deadline = time.monotonic() + timeout
+        while list((self.cache / ".rpc").glob(".rpc-stage-*")) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(list((self.cache / ".rpc").glob(".rpc-stage-*")), [])
+
+    def test_fully_received_range_survives_player_leaving_before_final_bytes(self):
+        self.start()
+        path = "/movies/leave.mp4"
+        self.leave_before_final_bytes(path)
+        try:
+            # Let the proxy observe the disconnect, then let the origin end its response.
+            time.sleep(0.3)
+            self.origin.release_range.set()
+            self.await_no_stage()
+        finally:
+            self.origin.release_range.set()
+        self.origin.requests.clear()
+        status, _, body = self.get("0-99", path=path)
+        self.assertEqual((status, body), (206, self.origin.data[:100]))
+        self.assertEqual(self.origin.requests, [])
+
+    def test_unended_origin_response_is_not_cached_after_player_leaves(self):
+        self.start()
+        path = "/movies/stalled.mp4"
+        self.leave_before_final_bytes(path)
+        try:
+            # The origin keeps the response open, so its end cannot be confirmed.
+            self.await_no_stage()
+        finally:
+            self.origin.release_range.set()
+        self.origin.requests.clear()
+        status, _, body = self.get("0-99", path=path)
+        self.assertEqual((status, body), (206, self.origin.data[:100]))
+        self.assertEqual([span for _, _, span in self.origin.requests], ["bytes=0-99"])
 
     def test_mp4_query_collision_preserves_both_files_and_evicts_whole_video(self):
         self.start(capacity=400)
@@ -359,6 +421,225 @@ class PlaybackTests(unittest.TestCase):
                     response = conn.getresponse()
                     self.assertEqual(response.status, 400)
                     response.read()
+    def test_offline_download_completes_while_same_url_is_playing(self):
+        self.start(capacity=64 * 1024 * 1024)
+        self.origin.data = b"P" * (16 * 1024 * 1024)
+        source = "/concurrent/movie.mp4"
+        started = threading.Event()
+        release = threading.Event()
+        errors = []
+
+        def player():
+            try:
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)) as conn:
+                    conn.request("GET", "/v1/" + self.source + source)
+                    with conn.getresponse() as response:
+                        self.assertEqual(response.status, 200)
+                        response.read(1)
+                        started.set()
+                        release.wait(30)
+                        self.assertEqual(len(response.read()), len(self.origin.data) - 1)
+            except Exception as error:
+                errors.append(error)
+                started.set()
+
+        thread = threading.Thread(target=player)
+        thread.start()
+        try:
+            self.assertTrue(started.wait(5))
+            self.assertEqual(self.await_offline_task(source, timeout=20)["state"], "completed")
+        finally:
+            release.set()
+            thread.join(10)
+        self.assertEqual(errors, [])
+        published = self.cache / "127.0.0.1" / "concurrent" / "movie.mp4"
+        self.assertEqual(published.read_bytes(), self.origin.data)
+
+    def test_offline_download_caches_octet_stream_media(self):
+        self.start()
+        self.origin.ignore_range = True
+        self.origin.resources["/media/clip.mkv"] = ("application/octet-stream", self.origin.data)
+        self.assertEqual(self.await_offline_task("/media/clip.mkv")["state"], "completed")
+        published = self.cache / "127.0.0.1" / "media" / "clip.mkv"
+        self.assertEqual(published.read_bytes(), self.origin.data)
+
+    def test_offline_waits_for_concurrent_whole_playback_at_single_file_capacity(self):
+        data = b"W" * (16 * 1024 * 1024)
+        self.start(capacity=len(data))
+        self.origin.ignore_range = True
+        self.origin.data = data
+        source = "/whole-capacity/movie.mp4"
+        started = threading.Event()
+        release = threading.Event()
+        errors = []
+
+        def player():
+            try:
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)) as conn:
+                    conn.request("GET", "/v1/" + self.source + source)
+                    with conn.getresponse() as response:
+                        self.assertEqual(response.status, 200)
+                        response.read(1)
+                        started.set()
+                        release.wait(30)
+                        self.assertEqual(len(response.read()), len(data) - 1)
+            except Exception as error:
+                errors.append(error)
+                started.set()
+
+        thread = threading.Thread(target=player)
+        thread.start()
+        path = "/v1/offline/" + self.source + source
+        try:
+            self.assertTrue(started.wait(5))
+            self.assertEqual(self.get(method="POST", proxy_path=path)[0], 202)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                task = json.loads(self.get(proxy_path=path)[2])
+                self.assertEqual(task["state"], "running")
+                time.sleep(0.05)
+        finally:
+            release.set()
+            thread.join(30)
+        self.assertEqual(errors, [])
+        deadline = time.monotonic() + 20
+        while True:
+            task = json.loads(self.get(proxy_path=path)[2])
+            if task["state"] != "running":
+                break
+            self.assertLess(time.monotonic(), deadline, task)
+            time.sleep(0.05)
+        self.assertEqual(task["state"], "completed")
+        published = self.cache / "127.0.0.1" / "whole-capacity" / "movie.mp4"
+        self.assertEqual(published.read_bytes(), data)
+
+    def test_stale_whole_playback_does_not_overwrite_newer_offline_version(self):
+        self.start(capacity=64 * 1024 * 1024)
+        self.origin.ignore_range = True
+        old = b"A" * (16 * 1024 * 1024)
+        new = b"B" * (16 * 1024 * 1024)
+        self.origin.data = old
+        source = "/whole-version/movie.mp4"
+        started = threading.Event()
+        release = threading.Event()
+        errors = []
+
+        def player():
+            try:
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)) as conn:
+                    conn.request("GET", "/v1/" + self.source + source)
+                    with conn.getresponse() as response:
+                        self.assertEqual(response.status, 200)
+                        response.read(1)
+                        started.set()
+                        release.wait(30)
+                        self.assertEqual(response.read(), old[1:])
+            except Exception as error:
+                errors.append(error)
+                started.set()
+
+        thread = threading.Thread(target=player)
+        thread.start()
+        try:
+            self.assertTrue(started.wait(5))
+            self.origin.data = new
+            self.origin.etag = '"two"'
+            self.assertEqual(self.await_offline_task(source, timeout=20)["state"], "completed")
+        finally:
+            release.set()
+            thread.join(30)
+        self.assertEqual(errors, [])
+        published = self.cache / "127.0.0.1" / "whole-version" / "movie.mp4"
+        self.assertEqual(published.read_bytes(), new)
+
+    def test_offline_takes_over_after_player_disconnects_mid_whole_playback(self):
+        data = b"T" * (16 * 1024 * 1024)
+        self.start(capacity=len(data))
+        self.origin.ignore_range = True
+        self.origin.data = data
+        source = "/takeover/movie.mp4"
+        started = threading.Event()
+        release = threading.Event()
+        errors = []
+
+        def player():
+            try:
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)) as conn:
+                    conn.request("GET", "/v1/" + self.source + source)
+                    with conn.getresponse() as response:
+                        self.assertEqual(response.status, 200)
+                        response.read(1)
+                        started.set()
+                        release.wait(30)
+                        # Disconnect abruptly; the staged whole write is abandoned.
+            except Exception as error:
+                errors.append(error)
+                started.set()
+
+        thread = threading.Thread(target=player)
+        thread.start()
+        path = "/v1/offline/" + self.source + source
+        try:
+            self.assertTrue(started.wait(5))
+            self.assertEqual(self.get(method="POST", proxy_path=path)[0], 202)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                task = json.loads(self.get(proxy_path=path)[2])
+                self.assertEqual(task["state"], "running")
+                time.sleep(0.05)
+        finally:
+            release.set()
+            thread.join(30)
+        self.assertEqual(errors, [])
+        deadline = time.monotonic() + 20
+        while True:
+            task = json.loads(self.get(proxy_path=path)[2])
+            if task["state"] != "running":
+                break
+            self.assertLess(time.monotonic(), deadline, task)
+            time.sleep(0.05)
+        self.assertEqual(task["state"], "completed")
+        published = self.cache / "127.0.0.1" / "takeover" / "movie.mp4"
+        self.assertEqual(published.read_bytes(), data)
+
+    def test_new_etag_reclaims_capacity_held_by_stale_whole_writer(self):
+        old = b"A" * (16 * 1024 * 1024)
+        new = b"B" * (16 * 1024 * 1024)
+        self.start(capacity=len(old))
+        self.origin.ignore_range = True
+        self.origin.data = old
+        source = "/stale-capacity/movie.mp4"
+        started = threading.Event()
+        release = threading.Event()
+        errors = []
+
+        def player():
+            try:
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)) as conn:
+                    conn.request("GET", "/v1/" + self.source + source)
+                    with conn.getresponse() as response:
+                        self.assertEqual(response.status, 200)
+                        response.read(1)
+                        started.set()
+                        release.wait(30)
+                        self.assertEqual(len(response.read()), len(old) - 1)
+            except Exception as error:
+                errors.append(error)
+                started.set()
+
+        thread = threading.Thread(target=player)
+        thread.start()
+        try:
+            self.assertTrue(started.wait(5))
+            self.origin.data = new
+            self.origin.etag = '"two"'
+            self.assertEqual(self.await_offline_task(source, timeout=20)["state"], "completed")
+        finally:
+            release.set()
+            thread.join(30)
+        self.assertEqual(errors, [])
+        published = self.cache / "127.0.0.1" / "stale-capacity" / "movie.mp4"
+        self.assertEqual(published.read_bytes(), new)
 
     def test_offline_reports_capacity_write_and_publication_failures(self):
         self.start(capacity=400)
