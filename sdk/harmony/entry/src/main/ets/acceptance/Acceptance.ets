@@ -149,7 +149,6 @@ export class Acceptance {
       fail = reject;
     });
     let seekTarget = -1;
-    let sawFirstFrame = false;
     player.on('stateChange', (state: string) => {
       if (state === 'initialized') {
         player.surfaceId = surfaceId;
@@ -163,23 +162,32 @@ export class Acceptance {
     player.on('error', (err: BusinessError) => {
       fail(new Error('player error ' + err.code));
     });
-    player.on('timeUpdate', (time: number) => {
-      if (!sawFirstFrame && time > 0) {
-        sawFirstFrame = true;
-        firstFrame();
-      }
-      if (seekTarget >= 0 && time >= seekTarget - 1500) {
+    // First rendered video frame, not merely playback time advancing: an
+    // audio-only or unrendered stream must not pass the first-frame gate.
+    player.on('startRenderFrame', () => {
+      firstFrame();
+    });
+    // seekDone fires only for an actual seek and reports the landed position,
+    // so natural playback reaching the midpoint cannot fake a seek pass.
+    player.on('seekDone', (seekTime: number) => {
+      if (seekTarget >= 0 && Math.abs(seekTime - seekTarget) <= 1500) {
         seekReached();
+      } else {
+        fail(new Error(`seek landed at ${seekTime}ms, expected ${seekTarget}ms`));
       }
     });
     player.url = address;
     await Acceptance.awaitWithTimeout(firstFrameDone, failed, 30000, 'first frame');
     Acceptance.log('FIRST_FRAME PASS');
     const duration = player.duration;
+    const before = player.currentTime;
     seekTarget = Math.floor(duration / 2);
+    if (seekTarget <= before + 5000) {
+      throw new Error('seek target is not ahead of current position');
+    }
     player.seek(seekTarget);
     await Acceptance.awaitWithTimeout(seekDone, failed, 30000, 'seek');
-    Acceptance.log(`SEEK PASS target=${seekTarget}ms duration=${duration}ms`);
+    Acceptance.log(`SEEK PASS target=${seekTarget}ms from=${before}ms duration=${duration}ms`);
     Acceptance.player = player;
   }
 
@@ -195,7 +203,7 @@ export class Acceptance {
       if (done(status)) {
         return status;
       }
-      await new Promise<void>((resolve) => setTimeout(resolve, 500));
+      await new Promise<void>((resolve) => setTimeout(resolve, 100));
     }
     throw new Error('download polling timed out');
   }
@@ -204,12 +212,17 @@ export class Acceptance {
     Acceptance.log('DOWNLOAD_STARTED ' + ProxyCache.startDownload(source, 0));
     let status = await Acceptance.pollUntil(source,
       (s) => s.processed_bytes >= cancelAfter || s.state !== 'running', 120000);
-    if (status.state === 'running') {
-      ProxyCache.cancelDownload(source);
-      status = await Acceptance.pollUntil(source, (s) => s.state !== 'running', 30000);
-      Acceptance.log(`DOWNLOAD_CANCELLED ${status.state} bytes=${status.processed_bytes}`);
-      ProxyCache.startDownload(source, 0);
+    if (status.state !== 'running') {
+      throw new Error('download left running before the cancel threshold (state='
+        + status.state + '); cannot prove cancellation');
     }
+    ProxyCache.cancelDownload(source);
+    status = await Acceptance.pollUntil(source, (s) => s.state !== 'running', 30000);
+    if (status.state !== 'cancelled') {
+      throw new Error('cancel did not land in cancelled state: ' + status.state);
+    }
+    Acceptance.log(`DOWNLOAD_CANCELLED bytes=${status.processed_bytes}`);
+    ProxyCache.startDownload(source, 0);
     status = await Acceptance.pollUntil(source,
       (s) => s.state === 'completed' || s.state === 'failed'
         || s.state === 'insufficient_capacity' || s.state === 'unsupported', 180000);

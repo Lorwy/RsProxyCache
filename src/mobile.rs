@@ -21,6 +21,8 @@ struct Instance {
 }
 
 fn start(dir: PathBuf, capacity: u64, hosts: &str) -> Result<()> {
+    #[cfg(target_env = "ohos")]
+    crate::ohos_log::init();
     let mut instance = INSTANCE.lock().unwrap();
     ensure!(instance.is_none(), "proxy is already started");
     let hosts: HashSet<_> = hosts

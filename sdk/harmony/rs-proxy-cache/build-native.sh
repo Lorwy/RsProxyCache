@@ -19,7 +19,7 @@ for abi in arm64-v8a x86_64; do
     mkdir -p "$work/libs/$abi"
     "$cc" -shared -Wl,--exclude-libs,ALL -Wl,--no-undefined \
         sdk/harmony/rs-proxy-cache/src/main/cpp/napi_bridge.c "target/$target/release/librs_proxy_cache.a" \
-        -lace_napi.z -lm -o "$work/libs/$abi/librsproxycache_napi.so"
+        -lace_napi.z -lhilog_ndk.z -lm -o "$work/libs/$abi/librsproxycache_napi.so"
     "$OHOS_NATIVE_HOME/llvm/bin/llvm-strip" --strip-unneeded "$work/libs/$abi/librsproxycache_napi.so"
 done
 mkdir -p "$output"

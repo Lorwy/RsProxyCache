@@ -49,8 +49,39 @@ DOWNLOAD_STARTED → DOWNLOAD_CANCELLED → DOWNLOAD_COMPLETED →
 FILE PASS → ACCEPTANCE PASSED
 ```
 
+The assertions are strict, so a run cannot pass without performing the action:
+
+- `FIRST_FRAME` waits for the AVPlayer `startRenderFrame` event (a decoded video
+  frame), not merely `prepared`/`playing`.
+- `SEEK` issues a forward seek and waits for `seekDone`, asserting the landing
+  position is within 1.5 s of a target at least 5 s ahead of the pre-seek
+  position. Natural playback reaching the target does not satisfy it.
+- `DOWNLOAD_CANCELLED` requires the `OfflineDownload` state to actually become
+  `cancelled`; a missed cancel throws and fails the run.
+
 `ACCEPTANCE FAILED <reason>` terminates a run. Force-stop the app between runs
 that change `source`, because the proxy is process-wide and starts once.
+
+## Proving a disk-cache hit after restart
+
+Replay with the same `cacheRun` in a fresh process. The Rust core routes its
+`tracing` logs to `hilog` under tag `RpcProxy` on OHOS. A genuine whole-file
+disk hit logs `cache hit … partial=false` for the playback GETs and emits no
+`cache miss` and no `origin response headers` in that phase. Assert all three
+conditions from `hdc shell hilog -x -T RpcProxy` after clearing the log before
+the replay; the `RpcAcceptance` markers alone do not prove the source of bytes.
+
+## Consuming the packaged HAR from an external app
+
+The entry module above depends on the SDK source directory for development.
+To smoke-test the artifact an external app actually installs, build the HAR
+(`sh sdk/harmony/build.sh` → `target/sdk/rs-proxy-cache.har`, an ohpm package
+containing `ets/modules.abc` and both ABI `.so`), then create a separate host
+project whose entry `oh-package.json5` depends on
+`'rs-proxy-cache': 'file:<abs>/rs-proxy-cache.har'`, copy the entry `src/` and
+`AppScope`, `ohpm install`, sign, `assembleHap`, install and run the same
+acceptance. This exercises the packaged bytecode and native libraries rather
+than the workspace sources.
 
 ## Notes
 
