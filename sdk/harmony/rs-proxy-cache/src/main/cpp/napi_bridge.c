@@ -1,4 +1,5 @@
 #include <napi/native_api.h>
+#include <hilog/log.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -9,6 +10,16 @@ extern char *rpc_download_progress(const char *);
 extern char *rpc_download_cancel(const char *);
 extern void rpc_close(void);
 extern void rpc_free_string(char *);
+extern void rpc_ohos_enable_acceptance_log(void);
+
+/* Fixed-signature hilog wrapper for the Rust acceptance log bridge. Calling
+ * the variadic OH_LOG_Print from C lets the compiler emit the correct
+ * variadic sequence (including the x86_64 SysV %al vector-register count) and
+ * uses the official header. OH_LOG_Print is @since 8, so the published .so
+ * keeps the SDK's minimum API 12. */
+void rpc_hilog_print(const char *tag, const char *message) {
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x0000, tag, "%{public}s", message);
+}
 
 /* NAPI strings carry standard UTF-8, so supplementary characters survive
  * unchanged. Read the exact byte length and append the NUL Rust expects. */
@@ -119,6 +130,15 @@ static napi_value close_proxy(napi_env env, napi_callback_info info) {
     return undefined;
 }
 
+/* Opt-in: installs the process-wide acceptance hilog subscriber. The SDK does
+ * not call this by default, so normal consumers get no global subscriber. */
+static napi_value enable_acceptance_log(napi_env env, napi_callback_info info) {
+    rpc_ohos_enable_acceptance_log();
+    napi_value undefined = NULL;
+    napi_get_undefined(env, &undefined);
+    return undefined;
+}
+
 static napi_value init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"start", NULL, start, NULL, NULL, NULL, napi_default, NULL},
@@ -127,6 +147,7 @@ static napi_value init(napi_env env, napi_value exports) {
         {"downloadProgress", NULL, download_progress, NULL, NULL, NULL, napi_default, NULL},
         {"downloadCancel", NULL, download_cancel, NULL, NULL, NULL, napi_default, NULL},
         {"close", NULL, close_proxy, NULL, NULL, NULL, napi_default, NULL},
+        {"enableAcceptanceLog", NULL, enable_acceptance_log, NULL, NULL, NULL, napi_default, NULL},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

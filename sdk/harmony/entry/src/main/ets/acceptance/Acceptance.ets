@@ -99,6 +99,7 @@ export class Acceptance {
           hosts.push(extra.trim());
         }
       }
+      ProxyCache.enableAcceptanceLog();
       ProxyCache.start(dir, 64 * 1024 * 1024, hosts);
       Acceptance.log('PROXY_STARTED hosts=' + hosts.join('|'));
       const address = ProxyCache.playbackUrl(Acceptance.source);
@@ -260,6 +261,9 @@ export class Acceptance {
       throw new Error('published file not found under ' + dir);
     }
     const size = fileIo.statSync(found).size;
+    if (size <= 0) {
+      throw new Error('published file is empty: ' + found);
+    }
     if (Acceptance.expectedBytes > 0 && size !== Acceptance.expectedBytes) {
       throw new Error(`published size ${size} != expected ${Acceptance.expectedBytes}`);
     }

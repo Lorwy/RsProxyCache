@@ -21,8 +21,6 @@ struct Instance {
 }
 
 fn start(dir: PathBuf, capacity: u64, hosts: &str) -> Result<()> {
-    #[cfg(target_env = "ohos")]
-    crate::ohos_log::init();
     let mut instance = INSTANCE.lock().unwrap();
     ensure!(instance.is_none(), "proxy is already started");
     let hosts: HashSet<_> = hosts
@@ -121,6 +119,14 @@ mod ffi {
         CString::new(value)
             .expect("output contains no NUL")
             .into_raw()
+    }
+
+    /// Opt-in acceptance logging (OHOS only). Installs the process-wide hilog
+    /// subscriber; never called by `rpc_start`, so default consumers get none.
+    #[cfg(target_env = "ohos")]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn rpc_ohos_enable_acceptance_log() {
+        crate::ohos_log::init();
     }
 
     #[unsafe(no_mangle)]

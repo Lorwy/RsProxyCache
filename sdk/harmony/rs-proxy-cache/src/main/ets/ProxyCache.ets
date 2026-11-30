@@ -4,6 +4,16 @@ import rpc from 'librsproxycache_napi.so';
 export class ProxyCache {
   private constructor() {}
 
+  /**
+   * Opt-in acceptance logging (OHOS). Installs a process-wide DEBUG hilog
+   * subscriber (tag RpcProxy) so host-side acceptance can assert cache hits
+   * and origin fetches. Not called by start(); normal consumers get no
+   * global subscriber.
+   */
+  static enableAcceptanceLog(): void {
+    rpc.enableAcceptanceLog();
+  }
+
   static start(cacheDirectory: string, capacityBytes: number, originHosts: string[]): void {
     if (capacityBytes < 0) {
       throw new Error('Negative cache capacity');

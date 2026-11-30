@@ -4,3 +4,4 @@ export const downloadStart: (source: string, bandwidth: number) => string | null
 export const downloadProgress: (source: string) => string | null;
 export const downloadCancel: (source: string) => string | null;
 export const close: () => void;
+export const enableAcceptanceLog: () => void;
