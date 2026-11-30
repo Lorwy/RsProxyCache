@@ -65,7 +65,7 @@ def measure(clip, loaded):
         if loaded:
             for index in range(2):
                 address = fixture.source + f"/background-{index}.mp4"
-                status, _, _ = fixture.get(method="POST", proxy_path="/v1/offline/" + address)
+                status, _, _ = fixture.get(method="POST", proxy_path="/rpc/v1/offline/" + address)
                 if status != 202:
                     raise RuntimeError(f"offline task returned {status}")
             deadline = time.monotonic() + 5
@@ -99,11 +99,11 @@ def measure(clip, loaded):
             times = {}
             for metric, start in [("cold_first_frame_ms", "0"), ("cold_seek_first_frame_ms", "9")]:
                 # Use independent source keys so both measurements start without cached video.
-                url = f"{base}/v1/{fixture.source}/playable.mp4?sig=a%2Fb&z=1"
+                url = f"{base}/rpc/v1/{fixture.source}/playable.mp4?sig=a%2Fb&z=1"
                 if start != "0":
                     asset = "/seek.mp4"
                     origin.resources[asset] = ("video/mp4", clip)
-                    url = f"{base}/v1/{fixture.source}{asset}"
+                    url = f"{base}/rpc/v1/{fixture.source}{asset}"
                 began = time.monotonic()
                 output = subprocess.check_output(
                     [FFMPEG, "-v", "error", "-ss", start, "-short_seek_size", "0",
