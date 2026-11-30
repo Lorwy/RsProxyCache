@@ -2,18 +2,20 @@
 //! runs can assert cache hits and origin fetches from the host. Other targets
 //! keep their existing subscriber setup untouched.
 
-use std::{
-    ffi::CString,
-    io::Write,
-    sync::Once,
-};
+use std::{ffi::CString, io::Write, sync::Once};
 
 unsafe extern "C" {
-    fn OH_LOG_PrintMsg(
+    // @since 8, keeping the SDK's minimum API 12 (OH_LOG_PrintMsg is @since 18
+    // and would raise the floor). The single variadic pointer is declared as a
+    // fixed sixth parameter: on aarch64/x86_64 the first variadic argument uses
+    // the same register/stack slot as a named one and no floating-point
+    // variadic arguments are passed, so this is ABI-safe.
+    fn OH_LOG_Print(
         kind: i32,
         level: i32,
         domain: u32,
         tag: *const std::ffi::c_char,
+        fmt: *const std::ffi::c_char,
         message: *const std::ffi::c_char,
     ) -> i32;
 }
@@ -45,11 +47,12 @@ impl Drop for HilogLine {
         }
         if let Ok(message) = CString::new(self.0.clone()) {
             unsafe {
-                OH_LOG_PrintMsg(
+                OH_LOG_Print(
                     LOG_APP,
                     LOG_INFO,
                     0x0000,
                     TAG.as_ptr() as *const std::ffi::c_char,
+                    c"%{public}s".as_ptr(),
                     message.as_ptr(),
                 );
             }

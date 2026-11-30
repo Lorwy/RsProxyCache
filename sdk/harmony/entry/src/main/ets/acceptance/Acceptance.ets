@@ -22,6 +22,7 @@ export class Acceptance {
   private static fileCheck: boolean = true;
   private static cacheRun: string = 'default';
   private static cancelAfterBytes: number = 1200000;
+  private static expectedBytes: number = 0;
   private static rawUrl: string = '';
   private static player: media.AVPlayer | null = null;
   private static savedContext: common.UIAbilityContext | null = null;
@@ -59,6 +60,10 @@ export class Acceptance {
     const cancel = params['cancelAfterBytes'];
     if (typeof cancel === 'number') {
       Acceptance.cancelAfterBytes = cancel;
+    }
+    const expected = params['expectedBytes'];
+    if (typeof expected === 'number' && expected > 0) {
+      Acceptance.expectedBytes = expected;
     }
     const raw = params['rawUrl'];
     if (typeof raw === 'string') {
@@ -254,6 +259,10 @@ export class Acceptance {
     if (!found) {
       throw new Error('published file not found under ' + dir);
     }
-    Acceptance.log(`FILE PASS ${found} ${fileIo.statSync(found).size}`);
+    const size = fileIo.statSync(found).size;
+    if (Acceptance.expectedBytes > 0 && size !== Acceptance.expectedBytes) {
+      throw new Error(`published size ${size} != expected ${Acceptance.expectedBytes}`);
+    }
+    Acceptance.log(`FILE PASS ${found} ${size}`);
   }
 }

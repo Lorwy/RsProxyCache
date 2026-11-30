@@ -38,6 +38,8 @@ Launch with `aa start -a EntryAbility -b <bundleName>` and pass parameters:
 - `--ps hls true` — expect a published `.m3u8` instead of the source file name.
 - `--ps fileCheck false` — skip the published-file assertion.
 - `--pi cancelAfterBytes <n>` — cancel the first download after `n` bytes.
+- `--pi expectedBytes <n>` — assert the published file size equals `n`
+  (known source length); omit to only require a non-empty file.
 - `--ps rawUrl <url>` — debug hook: play a URL directly, bypassing the proxy.
 
 Progress is reported through `hilog` with tag `RpcAcceptance`. A host script
@@ -65,7 +67,10 @@ that change `source`, because the proxy is process-wide and starts once.
 ## Proving a disk-cache hit after restart
 
 Replay with the same `cacheRun` in a fresh process. The Rust core routes its
-`tracing` logs to `hilog` under tag `RpcProxy` on OHOS. A genuine whole-file
+`tracing` logs to `hilog` under tag `RpcProxy` on OHOS. The bridge calls
+`OH_LOG_Print` (@since 8) with a `%{public}s` format so it respects the SDK's
+minimum API 12; `OH_LOG_PrintMsg` is @since 18 and is deliberately not used.
+A genuine whole-file
 disk hit logs `cache hit … partial=false` for the playback GETs and emits no
 `cache miss` and no `origin response headers` in that phase. Assert all three
 conditions from `hdc shell hilog -x -T RpcProxy` after clearing the log before
