@@ -530,7 +530,7 @@ impl Playback {
             None => target,
         };
         let mut request = Request::builder()
-            .uri(format!("/v1/{path}"))
+            .uri(format!("{}{path}", crate::playback::PREFIX))
             .method(method)
             .extension(crate::playback::OfflineFetch);
         if let Some(span) = span {

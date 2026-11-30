@@ -104,6 +104,7 @@ export class Acceptance {
       Acceptance.log('PROXY_STARTED hosts=' + hosts.join('|'));
       const address = ProxyCache.playbackUrl(Acceptance.source);
       Acceptance.log('PLAYBACK_URL ' + address);
+      Acceptance.log('PLAYBACK_URL ' + address);
       await Acceptance.playAndSeek(address, surfaceId);
       if (Acceptance.downloadCycle) {
         await Acceptance.runDownloadCycle(Acceptance.source, Acceptance.cancelAfterBytes);

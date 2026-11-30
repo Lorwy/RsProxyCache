@@ -65,8 +65,9 @@ fn playback_url(source: &str) -> Result<String> {
     instance.playback.origin.validate(source)?;
     let key = instance.playback.signing_key.as_ref().unwrap();
     Ok(format!(
-        "http://127.0.0.1:{}/v1/{}",
+        "http://127.0.0.1:{}{}{}",
         instance.port,
+        crate::playback::PREFIX,
         sign(key, source)
     ))
 }

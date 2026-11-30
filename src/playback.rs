@@ -35,6 +35,11 @@ use crate::{
 pub(crate) type Body = UnsyncBoxBody<Bytes, io::Error>;
 type Sender = mpsc::Sender<io::Result<Frame<Bytes>>>;
 
+/// Path every playback, HLS and offline request starts with. The `rpc` segment
+/// keeps this proxy recognisable when a host runs other services or cache
+/// libraries on the same loopback address.
+pub(crate) const PREFIX: &str = "/rpc/v1/";
+
 /// Marks an internal offline-download request. Such requests must always write
 /// to the cache and never contend for the player-oriented request lock, so a
 /// concurrent playback stream cannot turn a download into a cache bypass.
@@ -196,7 +201,7 @@ impl Playback {
         let Some(source) = request
             .uri()
             .path_and_query()
-            .and_then(|value| value.as_str().strip_prefix("/v1/"))
+            .and_then(|value| value.as_str().strip_prefix(PREFIX))
         else {
             return Ok(plain(StatusCode::NOT_FOUND, "unknown playback path"));
         };
@@ -499,8 +504,11 @@ impl Playback {
             let path = format!("hls/{}/{source}", resource.name());
             let base = self.proxy_base.as_deref().unwrap_or("");
             Ok(match &self.signing_key {
-                Some(key) => format!("{base}/v1/{}", crate::mobile::sign(key, &path)),
-                None => format!("{base}/v1/{path}"),
+                // Keep the OHOS absolute proxy base (the OHOS player mis-resolves
+                // relative URIs against a base that embeds the origin URL) AND the
+                // unified /rpc/v1/ prefix from the routing change.
+                Some(key) => format!("{base}{PREFIX}{}", crate::mobile::sign(key, &path)),
+                None => format!("{base}{PREFIX}{path}"),
             })
         })?;
         Ok(Response::builder()
