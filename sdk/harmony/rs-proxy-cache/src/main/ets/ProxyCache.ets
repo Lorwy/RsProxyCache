@@ -1,0 +1,55 @@
+import rpc from 'librsproxycache_napi.so';
+
+/** Process-wide proxy. Perform startup and shutdown off the UI thread. */
+export class ProxyCache {
+  private constructor() {}
+
+  static start(cacheDirectory: string, capacityBytes: number, originHosts: string[]): void {
+    if (capacityBytes < 0) {
+      throw new Error('Negative cache capacity');
+    }
+    for (const host of originHosts) {
+      if (host.includes(',')) {
+        throw new Error('Expected individual hosts');
+      }
+    }
+    const error: string | null = rpc.start(cacheDirectory, capacityBytes, originHosts.join(','));
+    if (error !== null) {
+      throw new Error(error);
+    }
+  }
+
+  static playbackUrl(source: string): string {
+    const url: string | null = rpc.playbackUrl(source);
+    if (url === null) {
+      throw new Error('Proxy unavailable or source invalid or disallowed');
+    }
+    return url;
+  }
+
+  static close(): void {
+    rpc.close();
+  }
+
+  /** Starts or joins an offline cache task and returns its JSON status. */
+  static startDownload(source: string, bandwidth: number): string {
+    if (bandwidth < 0) {
+      throw new Error('Negative HLS bandwidth');
+    }
+    const status: string | null = rpc.downloadStart(source, bandwidth);
+    if (status === null) {
+      throw new Error('Proxy unavailable or source invalid or disallowed');
+    }
+    return status;
+  }
+
+  /** Returns the task's JSON status, or null if there is no task. */
+  static downloadProgress(source: string): string | null {
+    return rpc.downloadProgress(source);
+  }
+
+  /** Requests cancellation and returns the current JSON status, or null if there is no task. */
+  static cancelDownload(source: string): string | null {
+    return rpc.downloadCancel(source);
+  }
+}

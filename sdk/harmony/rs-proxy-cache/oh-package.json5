@@ -1,0 +1,9 @@
+{
+  name: 'rs-proxy-cache',
+  version: '0.1.0',
+  description: 'Local video proxy cache for HarmonyOS',
+  main: 'Index.ets',
+  dependencies: {
+    'librsproxycache_napi.so': 'file:./src/main/cpp/types/librsproxycache_napi',
+  },
+}
