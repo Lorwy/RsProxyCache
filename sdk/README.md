@@ -86,9 +86,9 @@ if let error = rpc_start(directory.path, 64 * 1024 * 1024, "media.example.com") 
 
 | 操作 | Android | iOS | 独立服务 |
 | --- | --- | --- | --- |
-| 开始 | `ProxyCache.startDownload(source, bandwidth)` | `rpc_download_start(source, bandwidth)` | `POST /v1/offline/{完整源地址}` |
-| 查询 | `ProxyCache.downloadProgress(source)` | `rpc_download_progress(source)` | `GET /v1/offline/{完整源地址}` |
-| 取消 | `ProxyCache.cancelDownload(source)` | `rpc_download_cancel(source)` | `DELETE /v1/offline/{完整源地址}` |
+| 开始 | `ProxyCache.startDownload(source, bandwidth)` | `rpc_download_start(source, bandwidth)` | `POST /rpc/v1/offline/{完整源地址}` |
+| 查询 | `ProxyCache.downloadProgress(source)` | `rpc_download_progress(source)` | `GET /rpc/v1/offline/{完整源地址}` |
+| 取消 | `ProxyCache.cancelDownload(source)` | `rpc_download_cancel(source)` | `DELETE /rpc/v1/offline/{完整源地址}` |
 
 使用 HLS 主播放列表的 `BANDWIDTH` 指定清晰度。SDK 传 0 或 HTTP 请求省略 `X-RPC-Bandwidth` 时，优先选择最近播放的版本，首次选择带宽最低的版本。同一任务的并发请求共享进度。不同清晰度的请求在当前任务运行时收到 HTTP 409 或 SDK 返回的 `conflict: true`。
 

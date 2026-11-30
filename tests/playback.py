@@ -195,7 +195,7 @@ class PlaybackTests(unittest.TestCase):
     def get(self, spec=None, path=SIGNED_PATH, method="GET", headers_received=None, proxy_path=None):
         headers = {"Range": f"bytes={spec}"} if spec is not None else {}
         with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)) as conn:
-            conn.request(method, proxy_path or "/v1/" + self.source + path, headers=headers)
+            conn.request(method, proxy_path or "/rpc/v1/" + self.source + path, headers=headers)
             response = conn.getresponse()
             if headers_received is not None:
                 headers_received.set()
@@ -221,13 +221,25 @@ class PlaybackTests(unittest.TestCase):
         self.assertTrue(published.is_file())
         self.assertEqual(published.read_bytes(), self.origin.data)
 
+    def test_entry_requires_rpc_prefix(self):
+        self.start()
+        path = "/movies/demo.mp4"
+        for prefix in ("/v1/", "/rpc/", "/rpc/v1", "/v1/rpc/"):
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
+                conn.request("GET", prefix + self.source + path)
+                response = conn.getresponse()
+                self.assertEqual(response.status, 404, prefix)
+                response.read()
+        self.assertEqual(self.origin.requests, [])
+        self.assertEqual(self.get(path=path)[:1], (200,))
+
     def test_mp4_publishes_after_player_closes_first_range_early(self):
         self.start()
         path = "/movies/seek.mp4"
         published = self.cache / "127.0.0.1" / "movies" / "seek.mp4"
         self.origin.pause_body_range = "bytes=0-199"
         with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
-            conn.request("GET", "/v1/" + self.source + path, headers={"Range": "bytes=0-199"})
+            conn.request("GET", "/rpc/v1/" + self.source + path, headers={"Range": "bytes=0-199"})
             with conn.getresponse() as response:
                 self.assertEqual(response.status, 206)
                 self.assertEqual(response.read(100), self.origin.data[:100])
@@ -248,7 +260,7 @@ class PlaybackTests(unittest.TestCase):
         self.origin.unsized = {path}
         self.origin.hold_body_range = "bytes=0-99"
         with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
-            conn.request("GET", "/v1/" + self.source + path, headers={"Range": "bytes=0-99"})
+            conn.request("GET", "/rpc/v1/" + self.source + path, headers={"Range": "bytes=0-99"})
             response = conn.getresponse()
             self.assertEqual(response.status, 206)
             # The proxy has received the whole range and is holding its final bytes.
@@ -344,7 +356,7 @@ class PlaybackTests(unittest.TestCase):
         self.origin.block_path = "/active.mp4"
 
         def task_request(source, method="GET"):
-            status, _, body = self.get(method=method, proxy_path="/v1/offline/" + self.source + source)
+            status, _, body = self.get(method=method, proxy_path="/rpc/v1/offline/" + self.source + source)
             return status, json.loads(body)
 
         def await_state(source, state):
@@ -374,7 +386,7 @@ class PlaybackTests(unittest.TestCase):
 
     def test_offline_task_publishes_mp4_and_reports_completion(self):
         self.start()
-        path = "/v1/offline/" + self.source + "/download/movie.mp4"
+        path = "/rpc/v1/offline/" + self.source + "/download/movie.mp4"
         status, _, body = self.get(method="POST", proxy_path=path)
         self.assertEqual(status, 202)
         self.assertEqual(json.loads(body)["state"], "running")
@@ -410,10 +422,10 @@ class PlaybackTests(unittest.TestCase):
     def test_offline_rejects_invalid_requests_with_bad_request(self):
         self.start()
         status, _, _ = self.get(
-            method="POST", proxy_path="/v1/offline/https://example.com/video.mp4"
+            method="POST", proxy_path="/rpc/v1/offline/https://example.com/video.mp4"
         )
         self.assertEqual(status, 400)
-        path = "/v1/offline/" + self.source + "/video.mp4"
+        path = "/rpc/v1/offline/" + self.source + "/video.mp4"
         for bandwidth in ("0", "invalid"):
             with self.subTest(bandwidth=bandwidth):
                 with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
@@ -432,7 +444,7 @@ class PlaybackTests(unittest.TestCase):
         def player():
             try:
                 with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)) as conn:
-                    conn.request("GET", "/v1/" + self.source + source)
+                    conn.request("GET", "/rpc/v1/" + self.source + source)
                     with conn.getresponse() as response:
                         self.assertEqual(response.status, 200)
                         response.read(1)
@@ -476,7 +488,7 @@ class PlaybackTests(unittest.TestCase):
         def player():
             try:
                 with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)) as conn:
-                    conn.request("GET", "/v1/" + self.source + source)
+                    conn.request("GET", "/rpc/v1/" + self.source + source)
                     with conn.getresponse() as response:
                         self.assertEqual(response.status, 200)
                         response.read(1)
@@ -489,7 +501,7 @@ class PlaybackTests(unittest.TestCase):
 
         thread = threading.Thread(target=player)
         thread.start()
-        path = "/v1/offline/" + self.source + source
+        path = "/rpc/v1/offline/" + self.source + source
         try:
             self.assertTrue(started.wait(5))
             self.assertEqual(self.get(method="POST", proxy_path=path)[0], 202)
@@ -527,7 +539,7 @@ class PlaybackTests(unittest.TestCase):
         def player():
             try:
                 with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)) as conn:
-                    conn.request("GET", "/v1/" + self.source + source)
+                    conn.request("GET", "/rpc/v1/" + self.source + source)
                     with conn.getresponse() as response:
                         self.assertEqual(response.status, 200)
                         response.read(1)
@@ -565,7 +577,7 @@ class PlaybackTests(unittest.TestCase):
         def player():
             try:
                 with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)) as conn:
-                    conn.request("GET", "/v1/" + self.source + source)
+                    conn.request("GET", "/rpc/v1/" + self.source + source)
                     with conn.getresponse() as response:
                         self.assertEqual(response.status, 200)
                         response.read(1)
@@ -578,7 +590,7 @@ class PlaybackTests(unittest.TestCase):
 
         thread = threading.Thread(target=player)
         thread.start()
-        path = "/v1/offline/" + self.source + source
+        path = "/rpc/v1/offline/" + self.source + source
         try:
             self.assertTrue(started.wait(5))
             self.assertEqual(self.get(method="POST", proxy_path=path)[0], 202)
@@ -616,7 +628,7 @@ class PlaybackTests(unittest.TestCase):
         def player():
             try:
                 with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)) as conn:
-                    conn.request("GET", "/v1/" + self.source + source)
+                    conn.request("GET", "/rpc/v1/" + self.source + source)
                     with conn.getresponse() as response:
                         self.assertEqual(response.status, 200)
                         response.read(1)
@@ -745,7 +757,7 @@ class PlaybackTests(unittest.TestCase):
         self.assertEqual(self.await_offline_task(source)["state"], "completed")
 
     def await_offline_task(self, source, timeout=5):
-        path = "/v1/offline/" + self.source + source
+        path = "/rpc/v1/offline/" + self.source + source
         self.assertEqual(self.get(method="POST", proxy_path=path)[0], 202)
         deadline = time.monotonic() + timeout
         while True:
@@ -760,7 +772,7 @@ class PlaybackTests(unittest.TestCase):
     def test_failed_offline_download_can_retry_and_publish(self):
         self.start()
         source = "/retry/movie.mp4"
-        path = "/v1/offline/" + self.source + source
+        path = "/rpc/v1/offline/" + self.source + source
         published = self.cache / "127.0.0.1" / "retry" / "movie.mp4"
         self.assertEqual(self.get("0-99", path=source)[2], self.origin.data[:100])
         self.origin.fail_range = "bytes=100-199"
@@ -800,7 +812,7 @@ high.m3u8
                 f"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n{variant}.ts\n#EXT-X-ENDLIST\n".encode(),
             )
             self.origin.resources[f"/{variant}.ts"] = ("video/mp2t", variant.encode())
-        path = "/v1/offline/" + self.source + "/master.m3u8"
+        path = "/rpc/v1/offline/" + self.source + "/master.m3u8"
         published = self.cache / "127.0.0.1" / "master.m3u8"
         for bandwidth, expected in [(None, ["low.m3u8"]), (500, ["low.m3u8", "high.m3u8"])]:
             with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
@@ -823,7 +835,7 @@ high.m3u8
     def test_offline_cancel_preserves_previously_cached_range(self):
         self.start()
         source = "/cancel/movie.mp4"
-        path = "/v1/offline/" + self.source + source
+        path = "/rpc/v1/offline/" + self.source + source
         self.assertEqual(self.get("0-99", path=source)[2], self.origin.data[:100])
         self.origin.block_range = "bytes=100-199"
         try:
@@ -1088,12 +1100,12 @@ unsized.ts
                     input_seek = False
                     expected = decode(fixture, input_seek)
                 self.assertEqual(len(expected), 4)
-                url = f"http://127.0.0.1:{self.port}/v1/{self.source}/{segment_type}/movie.m3u8"
+                url = f"http://127.0.0.1:{self.port}/rpc/v1/{self.source}/{segment_type}/movie.m3u8"
                 decoded = decode(url, input_seek)
                 self.assertEqual(decoded, expected)
                 self.assertTrue(any(item[1].startswith(f"/{segment_type}/movie4")
                                     for item in self.origin.requests))
-                offline = f"/v1/offline/{self.source}/{segment_type}/movie.m3u8"
+                offline = f"/rpc/v1/offline/{self.source}/{segment_type}/movie.m3u8"
                 self.assertEqual(self.get(method="POST", proxy_path=offline)[0], 202)
                 deadline = time.monotonic() + 5
                 while True:
@@ -1233,7 +1245,7 @@ unsized.ts
         self.origin.pause_body_range = "bytes=20-39"
         store = self.cache / ".rpc"
         with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
-            conn.request("GET", "/v1/" + self.source + SIGNED_PATH, headers={"Range": "bytes=20-39"})
+            conn.request("GET", "/rpc/v1/" + self.source + SIGNED_PATH, headers={"Range": "bytes=20-39"})
             response = conn.getresponse()
             self.assertEqual(response.status, 206)
             self.assertEqual(response.read(10), self.origin.data[20:30])
@@ -1334,10 +1346,10 @@ unsized.ts
         self.origin.block_range = "bytes=0-"
         # The first response has headers, but no bytes and no completed cache reservation.
         with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)) as conn:
-            conn.request("GET", "/v1/" + self.source + SIGNED_PATH, headers={"Range": "bytes=0-"})
+            conn.request("GET", "/rpc/v1/" + self.source + SIGNED_PATH, headers={"Range": "bytes=0-"})
             self.assertEqual(conn.getresponse().status, 206)
             with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)) as reopened:
-                reopened.request("GET", "/v1/" + self.source + SIGNED_PATH, headers={"Range": "bytes=0-"})
+                reopened.request("GET", "/rpc/v1/" + self.source + SIGNED_PATH, headers={"Range": "bytes=0-"})
                 try:
                     self.assertEqual(reopened.getresponse().status, 206)
                     self.assertEqual(len(self.origin.requests), 2)
@@ -1470,7 +1482,7 @@ unsized.ts
                         "-g", "12", "-q:v", "3", "-movflags", "+faststart", str(mp4)], check=True, timeout=20)
         self.origin.mp4 = mp4.read_bytes()
         path = "/playable.mp4?sig=a%2Fb&z=1"
-        url = f"http://127.0.0.1:{self.port}/v1/{self.source}{path}"
+        url = f"http://127.0.0.1:{self.port}/rpc/v1/{self.source}{path}"
         subprocess.run([FFMPEG, "-v", "error", "-ss", "9", "-short_seek_size", "0", "-i", url,
                         "-frames:v", "4", "-f", "null", "-"], check=True, timeout=20)
         self.assertTrue(all(item[1] == path for item in self.origin.requests))

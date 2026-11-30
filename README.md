@@ -1,12 +1,12 @@
 # RsProxyCache
 
-用 Rust 实现的单文件视频和 HLS 点播代理缓存。播放器把完整源地址拼在代理的 `/v1/` 后面即可播放：
+用 Rust 实现的单文件视频和 HLS 点播代理缓存。播放器把完整源地址拼在代理的 `/rpc/v1/` 后面即可播放，路径中的 `rpc` 段用于在同一地址和端口上区分本代理与其他服务或缓存库：
 
 ```text
-http://127.0.0.1:8080/v1/https://media.example.com/video.mp4?token=a%2Fb&expires=123
+http://127.0.0.1:8080/rpc/v1/https://media.example.com/video.mp4?token=a%2Fb&expires=123
 ```
 
-HLS 点播使用同一入口，例如 `/v1/https://media.example.com/movie.m3u8`。入口可通过 `.m3u8` 后缀或源站 HLS 内容类型识别。将主列表、子列表、媒体数据和密钥涉及的所有源站域名加入允许列表。
+HLS 点播使用同一入口，例如 `/rpc/v1/https://media.example.com/movie.m3u8`。入口可通过 `.m3u8` 后缀或源站 HLS 内容类型识别。将主列表、子列表、媒体数据和密钥涉及的所有源站域名加入允许列表。
 
 ## 启动
 
@@ -46,7 +46,7 @@ RPC_ORIGIN_HOSTS=media.example.com,cdn.example.com cargo run --release --locked
 RPC_CACHE_DIR=./cache target/release/rs-proxy-cache clear 'https://media.example.com/video.mp4?token=a%2Fb&expires=123'
 ```
 
-显式离线缓存使用 `POST /v1/offline/{完整源地址}`，并在同一路径用 `GET` 查询进度或用 `DELETE` 请求取消。HLS 可通过 `X-RPC-Bandwidth` 指定主播放列表中的带宽。接口状态与移动端 SDK 共用同一下载任务语义。 [离线缓存接口](sdk/README.md#离线缓存)
+显式离线缓存使用 `POST /rpc/v1/offline/{完整源地址}`，并在同一路径用 `GET` 查询进度或用 `DELETE` 请求取消。HLS 可通过 `X-RPC-Bandwidth` 指定主播放列表中的带宽。接口状态与移动端 SDK 共用同一下载任务语义。 [离线缓存接口](sdk/README.md#离线缓存)
 
 ## 日志
 

@@ -35,6 +35,11 @@ use crate::{
 pub(crate) type Body = UnsyncBoxBody<Bytes, io::Error>;
 type Sender = mpsc::Sender<io::Result<Frame<Bytes>>>;
 
+/// Path every playback, HLS and offline request starts with. The `rpc` segment
+/// keeps this proxy recognisable when a host runs other services or cache
+/// libraries on the same loopback address.
+pub(crate) const PREFIX: &str = "/rpc/v1/";
+
 /// Marks an internal offline-download request. Such requests must always write
 /// to the cache and never contend for the player-oriented request lock, so a
 /// concurrent playback stream cannot turn a download into a cache bypass.
@@ -191,7 +196,7 @@ impl Playback {
         let Some(source) = request
             .uri()
             .path_and_query()
-            .and_then(|value| value.as_str().strip_prefix("/v1/"))
+            .and_then(|value| value.as_str().strip_prefix(PREFIX))
         else {
             return Ok(plain(StatusCode::NOT_FOUND, "unknown playback path"));
         };
@@ -493,8 +498,8 @@ impl Playback {
             self.origin.validate(source)?;
             let path = format!("hls/{}/{source}", resource.name());
             Ok(match &self.signing_key {
-                Some(key) => format!("/v1/{}", crate::mobile::sign(key, &path)),
-                None => format!("/v1/{path}"),
+                Some(key) => format!("{PREFIX}{}", crate::mobile::sign(key, &path)),
+                None => format!("{PREFIX}{path}"),
             })
         })?;
         Ok(Response::builder()
