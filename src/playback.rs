@@ -47,6 +47,10 @@ pub struct Playback {
     pub cache: Arc<Cache>,
     pub origin: Origin,
     pub(crate) signing_key: Option<ring::hmac::Key>,
+    /// Absolute proxy origin prefixed to rewritten HLS URIs. Needed on OHOS,
+    /// whose player resolves relative URIs against a base path containing an
+    /// embedded `://` into malformed URLs; other platforms keep relative URIs.
+    pub(crate) proxy_base: Option<String>,
     request_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     gaps: Mutex<HashMap<GapKey, Weak<GapFlight>>>,
     whole_flights: Mutex<HashMap<String, Weak<WholeFlight>>>,
@@ -151,6 +155,7 @@ impl Playback {
             downloads: Default::default(),
             recent_variants: Mutex::default(),
             signing_key: None,
+            proxy_base: None,
             request_locks: Mutex::default(),
             gaps: Mutex::default(),
             whole_flights: Mutex::default(),
@@ -492,9 +497,10 @@ impl Playback {
         let playlist = hls::rewrite(canonical, |resource, source| {
             self.origin.validate(source)?;
             let path = format!("hls/{}/{source}", resource.name());
+            let base = self.proxy_base.as_deref().unwrap_or("");
             Ok(match &self.signing_key {
-                Some(key) => format!("/v1/{}", crate::mobile::sign(key, &path)),
-                None => format!("/v1/{path}"),
+                Some(key) => format!("{base}/v1/{}", crate::mobile::sign(key, &path)),
+                None => format!("{base}/v1/{path}"),
             })
         })?;
         Ok(Response::builder()

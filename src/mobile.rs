@@ -32,18 +32,22 @@ fn start(dir: PathBuf, capacity: u64, hosts: &str) -> Result<()> {
     ensure!(!hosts.is_empty(), "source hosts are required");
     ensure!(dir.is_absolute(), "cache path must be absolute");
     let origin = Origin::new(hosts, false)?;
-    let mut playback = Playback::new(Cache::open_recoverable(dir, capacity), origin);
-    playback.signing_key = Some(
-        hmac::Key::generate(hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
-            .map_err(|_| anyhow::anyhow!("could not generate playback signing key"))?,
-    );
-    let playback = Arc::new(playback);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
     let listener = runtime.block_on(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
     let port = listener.local_addr()?.port();
+    let mut playback = Playback::new(Cache::open_recoverable(dir, capacity), origin);
+    playback.signing_key = Some(
+        hmac::Key::generate(hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
+            .map_err(|_| anyhow::anyhow!("could not generate playback signing key"))?,
+    );
+    #[cfg(target_env = "ohos")]
+    {
+        playback.proxy_base = Some(format!("http://127.0.0.1:{port}"));
+    }
+    let playback = Arc::new(playback);
     let server = runtime.spawn(crate::serve(listener, playback.clone()));
     *instance = Some(Instance {
         _runtime: runtime,
