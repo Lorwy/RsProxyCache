@@ -7,6 +7,9 @@ mod range;
 
 mod mobile;
 
+#[cfg(target_env = "ohos")]
+mod ohos_log;
+
 use std::sync::Arc;
 
 use hyper::{server::conn::http1, service::service_fn};

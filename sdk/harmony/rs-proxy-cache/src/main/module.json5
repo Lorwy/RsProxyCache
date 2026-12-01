@@ -1,0 +1,7 @@
+{
+  module: {
+    name: 'rs_proxy_cache',
+    type: 'har',
+    deviceTypes: ['default', 'tablet', '2in1'],
+  },
+}

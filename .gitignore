@@ -21,3 +21,11 @@ __pycache__/
 /sdk/android/.idea/
 /sdk/android/**/build/
 /sdk/android/**/local.properties
+
+# HarmonyOS hvigor project output
+/sdk/harmony/**/build/
+/sdk/harmony/**/oh_modules/
+/sdk/harmony/**/.hvigor/
+/sdk/harmony/**/oh-package-lock.json5
+/sdk/harmony/**/BuildProfile.ets
+/sdk/harmony/rs-proxy-cache/libs/

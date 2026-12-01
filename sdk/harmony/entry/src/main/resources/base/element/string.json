@@ -1,0 +1,8 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "RsProxyCache acceptance" },
+    { "name": "ability_desc", "value": "RsProxyCache acceptance" },
+    { "name": "ability_label", "value": "RpcAcceptance" },
+    { "name": "app_name", "value": "RpcAcceptance" }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  name: 'entry',
+  version: '0.1.0',
+  description: 'RsProxyCache acceptance app',
+  main: '',
+  dependencies: {
+    'rs-proxy-cache': 'file:../rs-proxy-cache',
+  },
+}
