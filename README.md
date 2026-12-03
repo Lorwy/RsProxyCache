@@ -61,7 +61,7 @@ cargo run --release --locked
 RPC_CACHE_DIR=./cache target/release/rs-proxy-cache clear 'https://media.example.com/video.mp4?token=a%2Fb&expires=123'
 ```
 
-显式离线缓存使用 `POST /rpc/v1/offline/{完整源地址}`，并在同一路径用 `GET` 查询进度或用 `DELETE` 请求取消。HLS 可通过 `X-RPC-Bandwidth` 指定主播放列表中的带宽。接口状态与移动端 SDK 共用同一下载任务语义。 [离线缓存接口](sdk/README.md#离线缓存)
+显式离线缓存使用 `POST /rpc/v1/offline/{完整源地址}`，并在同一路径用 `GET` 查询进度或用 `DELETE` 请求取消。HLS 可通过 `X-RPC-Bandwidth` 指定主播放列表中的带宽。接口状态与 iOS、HarmonyOS SDK 共用同一下载任务语义。 [离线缓存接口](sdk/README.md#离线缓存)
 
 ## 日志
 
@@ -82,4 +82,4 @@ sh tests/verify.sh --full   # 另跑真实媒体解码和跳转，需要 PATH �
 
 ## 移动端 SDK
 
-Android AAR、HarmonyOS HAR 和 iOS XCFramework 共用 Rust 代理与磁盘缓存。构建、接入及验收见 [移动端接入](sdk/README.md)。
+Android AAR、HarmonyOS HAR 和 iOS XCFramework 共用 Rust 代理与磁盘缓存。Android 通过 App 私有的绑定 Service 为各进程按需读取视频，最后一个播放器解绑时停止回源。构建、接入及验收见 [移动端接入](sdk/README.md)。

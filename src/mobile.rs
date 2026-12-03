@@ -48,6 +48,7 @@ fn start(dir: PathBuf, capacity: u64, hosts: &str, headers: &str, scope: &str) -
     let listener = runtime.block_on(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
     let port = listener.local_addr()?.port();
     let mut playback = Playback::new(Cache::open_recoverable(dir, capacity, scope)?, origin);
+    playback.window_open_ranges = cfg!(target_os = "android");
     playback.signing_key = Some(
         hmac::Key::generate(hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
             .map_err(|_| anyhow::anyhow!("could not generate playback signing key"))?,

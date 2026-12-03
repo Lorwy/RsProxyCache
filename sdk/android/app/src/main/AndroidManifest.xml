@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application android:label="RsProxyCache Sample" android:theme="@android:style/Theme.Material.Light.NoActionBar"
+    <application android:name=".SampleApplication" android:label="RsProxyCache Sample" android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:networkSecurityConfig="@xml/network_security_config">
         <activity android:name=".SampleActivity" android:exported="true">
             <intent-filter>

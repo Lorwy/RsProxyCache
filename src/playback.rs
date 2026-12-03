@@ -56,10 +56,22 @@ pub struct Playback {
     /// whose player resolves relative URIs against a base path containing an
     /// embedded `://` into malformed URLs; other platforms keep relative URIs.
     pub(crate) proxy_base: Option<String>,
+    pub(crate) window_open_ranges: bool,
     request_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     gaps: Mutex<HashMap<GapKey, Weak<GapFlight>>>,
     whole_flights: Mutex<HashMap<String, Weak<WholeFlight>>>,
 }
+
+#[derive(Debug)]
+struct IgnoredRange;
+
+impl std::fmt::Display for IgnoredRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("origin ignored Range")
+    }
+}
+
+impl std::error::Error for IgnoredRange {}
 
 enum BodyWriter {
     Interval(IntervalWriter),
@@ -161,6 +173,7 @@ impl Playback {
             recent_variants: Mutex::default(),
             signing_key: None,
             proxy_base: None,
+            window_open_ranges: false,
             request_locks: Mutex::default(),
             gaps: Mutex::default(),
             whole_flights: Mutex::default(),
@@ -273,11 +286,33 @@ impl Playback {
                 },
             }
         };
+        let offline = request.extensions().get::<OfflineFetch>().is_some();
+        if self.window_open_ranges
+            && resource.is_none() // HLS references already delimit each playlist or segment.
+            && !head
+            && !offline
+            && matches!(requested, Requested::Whole | Requested::From(_, None))
+            && let Some(response) = self.windowed(source, &uri, requested).await?
+        {
+            return Ok(response);
+        }
+        self.media(source, &uri, resource, requested, head, offline)
+            .await
+    }
+
+    async fn media(
+        self: &Arc<Self>,
+        source: &str,
+        uri: &http::Uri,
+        resource: Option<Resource>,
+        requested: Requested,
+        head: bool,
+        offline: bool,
+    ) -> Result<Response<Body>> {
         let key = cache::key(source);
         tracing::Span::current().record("cache_key", &key);
         tracing::debug!(range = %requested.upstream(), "playback request");
 
-        let offline = request.extensions().get::<OfflineFetch>().is_some();
         let guard = if head || offline {
             None
         } else {
@@ -420,12 +455,123 @@ impl Playback {
                 let body = self.stream(vec![part], guard, None);
                 relay_headers(status, &headers, body)
             }
-            StatusCode::OK => anyhow::bail!("origin ignored Range"),
+            StatusCode::OK => Err(IgnoredRange.into()),
             status if status.is_client_error() || status.is_server_error() => {
                 relay_headers(status, origin.headers(), empty())
             }
             _ => anyhow::bail!("unexpected origin response"),
         }
+    }
+
+    // A player often requests bytes=N- and then seeks or closes early. Fetch the
+    // next window only when Hyper polls the downstream body past the last one.
+    async fn windowed(
+        self: &Arc<Self>,
+        source: &str,
+        uri: &http::Uri,
+        requested: Requested,
+    ) -> Result<Option<Response<Body>>> {
+        const WINDOW: u64 = 256 * 1024;
+        let cached = self.cache.metadata(&cache::key(source));
+        let metadata = match cached {
+            Some(metadata) => metadata,
+            None => {
+                // HEAD lets us keep a single streaming GET for origins without
+                // a stable validator, without downloading a speculative prefix.
+                let head = self.origin.fetch(source, Method::HEAD, None).await;
+                let Ok(head) = head else { return Ok(None) };
+                if head.status() != StatusCode::OK || hls::playlist_type(head.headers()) {
+                    return Ok(None);
+                }
+                let Some(size) = content_length(head.headers())? else {
+                    return Ok(None);
+                };
+                if !head
+                    .headers()
+                    .get(header::ACCEPT_RANGES)
+                    .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"bytes"))
+                {
+                    return Ok(None);
+                }
+                origin_metadata(&head, size)?
+            }
+        };
+        let Some(span) = requested.resolve(metadata.size) else {
+            return Ok(None);
+        };
+        if metadata.etag.is_none() || span.end - span.start <= WINDOW {
+            return Ok(None);
+        }
+
+        let first_end = span.start + WINDOW;
+        let first_range = Requested::From(span.start, Some(first_end - 1));
+        let first = match self
+            .media(source, uri, None, first_range, false, false)
+            .await
+        {
+            Err(error) if error.is::<IgnoredRange>() && matches!(requested, Requested::Whole) => {
+                // Some origins advertise byte ranges on HEAD but return 200 on GET.
+                return Ok(None);
+            }
+            other => other?,
+        };
+        if first.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+            // Revalidate the original open range if the representation shrank after HEAD.
+            return Ok(None);
+        }
+        if first.status().is_client_error() || first.status().is_server_error() {
+            return Ok(Some(first));
+        }
+        if first.extensions().get::<Metadata>() != Some(&metadata) {
+            // No response bytes have reached the player. Re-plan on the current version.
+            return Ok(None);
+        }
+
+        let playback = self.clone();
+        let source = source.to_owned();
+        let uri = uri.clone();
+        let end = span.end;
+        let expected = metadata.clone();
+        let windows = stream::try_unfold(
+            (
+                first.into_body(),
+                first_end,
+                playback,
+                source,
+                uri,
+                expected,
+            ),
+            move |(mut body, mut next, playback, source, uri, expected)| async move {
+                loop {
+                    if let Some(frame) = body.frame().await {
+                        return Ok(Some((
+                            frame?,
+                            (body, next, playback, source, uri, expected),
+                        )));
+                    }
+                    if next == end {
+                        return Ok::<_, io::Error>(None);
+                    }
+                    let stop = next.saturating_add(WINDOW).min(end);
+                    let range = Requested::From(next, Some(stop - 1));
+                    let response = playback
+                        .media(&source, &uri, None, range, false, false)
+                        .await
+                        .map_err(io::Error::other)?;
+                    if response.status() != StatusCode::PARTIAL_CONTENT
+                        || response.extensions().get::<Metadata>() != Some(&expected)
+                    {
+                        return Err(io::Error::other(
+                            "origin representation changed or range unavailable",
+                        ));
+                    }
+                    body = response.into_body();
+                    next = stop;
+                }
+            },
+        );
+        let body = StreamBody::new(windows).boxed_unsync();
+        Ok(Some(media_response(requested, span, &metadata, body)?))
     }
 
     async fn key(&self, origin: Response<Incoming>, head: bool) -> Result<Response<Body>> {
@@ -1053,7 +1199,7 @@ fn media_response(
     if let Some(etag) = &metadata.etag {
         response = response.header(header::ETAG, etag);
     }
-    Ok(response.body(body)?)
+    Ok(response.extension(metadata.clone()).body(body)?)
 }
 
 fn relay_headers(status: StatusCode, headers: &HeaderMap, body: Body) -> Result<Response<Body>> {
@@ -1101,4 +1247,131 @@ pub(crate) fn full(bytes: Bytes) -> Body {
     Full::new(bytes)
         .map_err(|never| match never {})
         .boxed_unsync()
+}
+
+#[cfg(test)]
+mod android_range_tests {
+    use super::*;
+    use hyper::{server::conn::http1, service::service_fn};
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
+
+    // The consumer deliberately stops polling after one window. The origin records every GET.
+    #[tokio::test]
+    async fn windows_follow_consumption_and_reuse_exact_cached_ranges() {
+        const SIZE: usize = 1024 * 1024;
+        const WINDOW: usize = 256 * 1024;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let source = format!("http://{}/video.mp4", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let recorded = recorded.clone();
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let mut response = Response::builder()
+                        .header(header::ETAG, "\"video\"")
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .header(header::CONTENT_TYPE, "video/mp4");
+                    let bytes = if request.method() == Method::HEAD {
+                        response = response.header(header::CONTENT_LENGTH, SIZE);
+                        Vec::new()
+                    } else {
+                        let range = request.headers()[header::RANGE].to_str().unwrap();
+                        let span = Requested::parse(range)
+                            .unwrap()
+                            .resolve(SIZE as u64)
+                            .unwrap();
+                        recorded.lock().unwrap().push(range.to_owned());
+                        response = response.status(206).header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {}-{}/{SIZE}", span.start, span.end - 1),
+                        );
+                        vec![7; (span.end - span.start) as usize]
+                    };
+                    async move {
+                        Ok::<_, Infallible>(response.body(Full::new(Bytes::from(bytes))).unwrap())
+                    }
+                });
+                tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(socket), service));
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().to_owned(), 4 * SIZE as u64, "").unwrap();
+        let origin = Origin::new(["127.0.0.1".to_owned()].into_iter().collect(), true).unwrap();
+        let mut playback = Playback::new(cache, origin);
+        playback.window_open_ranges = true;
+        let playback = Arc::new(playback);
+        let request = |range: Option<&str>| {
+            let mut request = Request::get(format!("{PREFIX}{source}"));
+            if let Some(range) = range {
+                request = request.header(header::RANGE, range);
+            }
+            request.body(()).unwrap()
+        };
+
+        let response = playback.handle(request(None)).await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], SIZE.to_string());
+        let mut body = response.into_body();
+        let mut size = 0;
+        while size < WINDOW {
+            size += body
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap()
+                .len();
+        }
+        drop(body);
+        assert_eq!(*requests.lock().unwrap(), ["bytes=0-262143"]);
+        for _ in 0..2 {
+            let response = playback
+                .handle(request(Some("bytes=262128-262159")))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 206);
+            assert_eq!(
+                response
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .as_ref(),
+                &[7; 32]
+            );
+        }
+        assert_eq!(
+            *requests.lock().unwrap(),
+            ["bytes=0-262143", "bytes=262144-262159"]
+        );
+
+        let response = playback
+            .handle(request(Some("bytes=524288-")))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers()[header::CONTENT_RANGE],
+            "bytes 524288-1048575/1048576"
+        );
+        assert_eq!(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .len(),
+            SIZE / 2
+        );
+        assert_eq!(
+            &requests.lock().unwrap()[2..],
+            ["bytes=524288-786431", "bytes=786432-1048575"]
+        );
+    }
 }

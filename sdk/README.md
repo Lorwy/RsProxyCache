@@ -1,6 +1,6 @@
 # RsProxyCache SDK
 
-组件在宿主 App 进程内运行，支持通过 HTTP Range 读取的单文件 MP4 和 HLS 点播。一个进程启动一次代理，多个播放器可以共享它。请把缓存目录设置为 App 私有缓存目录，所有重定向目标也需要加入源站白名单。
+组件支持通过 HTTP Range 读取的单文件 MP4 和 HLS 点播。Android 的播放器绑定同一个私有 Service；iOS 和 HarmonyOS 在宿主进程内运行代理。请把缓存目录设置为 App 私有缓存目录，所有重定向目标也需要加入源站白名单。
 
 在后台线程进行代理启停。启动成功后才生成代理播放地址，并直接把返回值交给播放器。代理重启后用原始源地址重新生成地址。源地址和代理播放地址可能包含凭据，应避免写入日志。
 
@@ -26,31 +26,49 @@ sdk/android/gradlew -p sdk/android :app:assembleDebug :rs-proxy-cache:assembleRe
 
 ```kotlin
 import androidx.media3.common.MediaItem
-import cn.gavinliu.rsproxycache.ProxyCache
+import cn.gavinliu.rsproxycache.ProxyCacheClient
+import cn.gavinliu.rsproxycache.ProxyCacheConfig
+import android.app.Application
 import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
-// 在后台线程初始化。
-ProxyCache.start(File(context.cacheDir, "video"), 64L * 1024 * 1024,
-    listOf("media.example.com"))
-val address = ProxyCache.playbackUrl(sourceUrl)
+// 在 AndroidManifest 的 application 上声明 android:name=".App"。
+class App : Application(), ProxyCacheConfig.Provider {
+    override fun proxyCacheConfig() = ProxyCacheConfig(
+        File(cacheDir, "video"), 64L * 1024 * 1024, listOf("media.example.com")
+    )
+}
 
-// 在播放器线程设置媒体。
+// 每个播放器持有一个 client。主进程和子进程都可以先绑定。
+val client = ProxyCacheClient(context) {
+    // Service 意外重启后，在此重新执行下方的取址和 prepare，恢复到保存的播放位置。
+}
+val address = withContext(Dispatchers.IO) { client.playbackUrl(sourceUrl) }
 player.setMediaItem(MediaItem.fromUri(address))
 player.prepare()
 player.play()
+
+// 播放器销毁时：
+player.release()
+client.close()
 ```
+
+SDK 通过显式 Intent 和 `BIND_AUTO_CREATE` 绑定 App 私有的 `:rsproxycache` 进程。Service 在工作线程从本进程的 Application 读取配置。首次取址时启动 Rust 代理，后续签发地址时核对配置，配置变更会拒绝签发。各播放器只传源地址。账号或白名单变更时，释放所有旧连接，再用新配置绑定；固定请求头和账号状态需要能在 Service 进程内读取。签名地址经 Binder 返回，视频数据通过回环 HTTP 读取。播放器释放自己的绑定后，其余进程仍能播放。最后一个绑定释放或其进程退出时，Service 关闭代理并中断在途读取，已提交的区间留在磁盘。宿主需在重新连接回调中从原始源地址取址，旧 URL 随代理实例失效。完整代码见 [示例播放器](android/app/src/main/java/cn/gavinliu/rpcacceptance/SampleActivity.java)。
+
+明确指定首尾的 Range 只回源所请求的区间或其中缺失的部分。对开放区间和无 Range 的 GET，已知大小、支持区间且有强 ETag 的大文件按 256 KiB 窗口流式读取；冷启动通过 HEAD 判断源站能力。其他源站使用单个流式响应，播放器断开时停止读取。播放器主动缓冲以及 HTTP/TCP 在途数据仍会产生流量。播放到末尾可以自然收齐整个文件。HLS 只读取播放器实际请求的列表、分片和密钥。
 
 Media3 播放 HLS 需要加入与播放器版本一致的 `media3-exoplayer-hls`。如果源地址没有 `.m3u8` 后缀，使用 `MediaItem.Builder().setUri(address).setMimeType(MimeTypes.APPLICATION_M3U8)` 传给播放器。HLS 的子列表、分片和密钥如果来自其他域名，也需在启动时配置其源站白名单。
 
-宿主关闭最后一个播放器后，可以在后台线程调用 `ProxyCache.close()`。组件抛出的启动或地址生成错误由宿主管理。播放中的请求错误通过播放器报告。
+在协程以外使用时，可在工作线程直接调用 `client.playbackUrl(sourceUrl)`。服务启动或签发地址失败时该方法抛出异常，HTTP 播放错误由播放器报告。
 
 ### Media3 验收
 
-示例 App 的 debug 版本包含独立的自动验收入口。安装 debug APK 后，运行 `adb shell am start -n cn.gavinliu.rpcacceptance/.PlaybackActivity --es source <URL>`，传入支持 Range 的 HTTPS MP4。验收 App 会起播并跳到中间位置，可观察 `RpcAcceptance` 日志。切到后台并返回验证恢复。传入 `--ez warm true` 可在起播前通过代理完整读取视频，测试视频需小于配置的缓存容量。确认落盘后断开模拟器外网、强制停止验收 App，再用同一源地址重新启动。重启时省略 `warm` 参数，观察播放器能否从缓存起播并跳转。
+示例 App 的 debug 版本包含独立的自动验收入口。安装 debug APK 后，运行 `adb shell am start -n cn.gavinliu.rpcacceptance/.PlaybackActivity --es source <URL>`，传入支持 Range 的 HTTPS MP4。验收 App 会起播并跳到中间位置，可观察 `RpcAcceptance` 日志。切到后台并返回验证恢复。跨重启复用时，先确认目标区间已缓存，然后强制停止 App，再使用同一源地址播放并核对源站请求计数。
 
 HLS 使用相同的 `source` 参数。可加 `--ez hls true` 显式设置 Media3 的媒体类型，并加 `--ez verifyTracks true` 在跳转成功后切换到可用的其他视频、音轨和字幕轨道，通过 `EventLogger` 检查实际加载的格式。验收已发布的明文 HLS 时，断网重启 App，使用同一个源地址生成新的代理播放地址。AES-128 HLS 的播放列表和密钥仍需回源。
 
-验收离线下载时传入 `--ez downloadCycle true` 和唯一的 `--es cacheRun <名称>`。App 调用 SDK 下载，达到 `--el cancelAfterBytes <字节数>` 后取消，检查本轮保留的媒体数据，再重新发起至完成。默认取消阈值为 1,200,000 字节，HLS 可按分片大小调整。完成后断网并强制停止 App，再用相同的 `source` 和 `cacheRun` 启动，省略 `downloadCycle`。在 `RpcAcceptance` 日志中查看首帧和跳转后的播放位置。
+执行 `:app:connectedDebugAndroidTest` 检查双进程绑定、最后解绑和代理进程重启。提供 instrumentation 参数 `-e origin <受控源站地址>` 可同时验收网络流量。源站的 `/video.mp4` 应只收到一次 `bytes=4000-4031`（32 字节）；用支持 Range、强 ETag 的大文件作为 `/slow.mp4`，限速发送以模拟播放中途解绑，并检查源站在发送完整文件前断开。
 
 ## iOS
 
@@ -113,7 +131,7 @@ AVPlayer 可直接播放 HLS；源地址没有 `.m3u8` 后缀时由代理按源�
 
 源站要求 `Referer`、`User-Agent`、`Cookie` 或 `Authorization` 等固定请求头时，可在启动时把它们绑定到显式的 HTTPS 源站（`https://主机` 或 `https://主机:端口`）。每次请求和每一跳重定向都按 scheme、主机和端口重新匹配，只有精确命中的 HTTPS 源站才附加对应请求头；明文 HTTP 和未绑定目标一律不附加。命中目标的播放、HLS 播放列表、分片、密钥、离线下载与缺口补齐携带同一组值，语义与独立服务的 `RPC_ORIGIN_HEADERS` 一致。
 
-- Android：`ProxyCache.start(cacheDirectory, capacityBytes, originHosts, originHeaders, cacheScope)`，`originHeaders` 为 `Map<String, Map<String, String>>`（源站 → 请求头）；原有三参数重载不配置请求头。
+- Android：`ProxyCacheConfig(cacheDirectory, capacityBytes, originHosts, originHeaders, cacheScope)`，`originHeaders` 为 `Map<String, Map<String, String>>`（源站 → 请求头）；三参数构造函数使用空的回源请求头。
 - HarmonyOS：`ProxyCache.start(cacheDirectory, capacityBytes, originHosts, originHeaders?, cacheScope?)`，`originHeaders` 为 `Record<string, Record<string, string>>`。
 - iOS：`rpc_start` 第四个参数 `headers_json` 传按源站绑定的 JSON 对象字符串，例如 `"{\"https://media.example.com\":{\"Referer\":\"https://app.example/\"}}"`；传 `NULL` 表示不配置。第五个参数 `cache_scope` 传作用域标签。
 
@@ -123,11 +141,13 @@ AVPlayer 可直接播放 HLS；源地址没有 `.m3u8` 后缀时由代理按源�
 
 ## 离线缓存
 
-| 操作 | Android | HarmonyOS | iOS | 独立服务 |
-| --- | --- | --- | --- | --- |
-| 开始 | `ProxyCache.startDownload(source, bandwidth)` | `ProxyCache.startDownload(source, bandwidth)` | `rpc_download_start(source, bandwidth)` | `POST /rpc/v1/offline/{完整源地址}` |
-| 查询 | `ProxyCache.downloadProgress(source)` | `ProxyCache.downloadProgress(source)` | `rpc_download_progress(source)` | `GET /rpc/v1/offline/{完整源地址}` |
-| 取消 | `ProxyCache.cancelDownload(source)` | `ProxyCache.cancelDownload(source)` | `rpc_download_cancel(source)` | `DELETE /rpc/v1/offline/{完整源地址}` |
+Android SDK 只提供按需播放缓存。以下接口用于其他平台的显式整片下载。
+
+| 操作 | HarmonyOS | iOS | 独立服务 |
+| --- | --- | --- | --- |
+| 开始 | `ProxyCache.startDownload(source, bandwidth)` | `rpc_download_start(source, bandwidth)` | `POST /rpc/v1/offline/{完整源地址}` |
+| 查询 | `ProxyCache.downloadProgress(source)` | `rpc_download_progress(source)` | `GET /rpc/v1/offline/{完整源地址}` |
+| 取消 | `ProxyCache.cancelDownload(source)` | `rpc_download_cancel(source)` | `DELETE /rpc/v1/offline/{完整源地址}` |
 
 使用 HLS 主播放列表的 `BANDWIDTH` 指定清晰度。SDK 传 0 或 HTTP 请求省略 `X-RPC-Bandwidth` 时，优先选择最近播放的版本，首次选择带宽最低的版本。同一任务的并发请求共享进度。不同清晰度的请求在当前任务运行时收到 HTTP 409 或 SDK 返回的 `conflict: true`。
 
