@@ -90,6 +90,13 @@ impl HostRules {
         !self.any && self.exact.is_empty() && self.suffixes.is_empty()
     }
 
+    /// Whether the rules allow every host (`*`). The standalone service
+    /// rejects combining this with private origins: that would widen a
+    /// deployment's limited private authorization to every network target.
+    pub fn is_any(&self) -> bool {
+        self.any
+    }
+
     pub fn len(&self) -> usize {
         usize::from(self.any) + self.exact.len() + self.suffixes.len()
     }
@@ -478,6 +485,8 @@ mod tests {
 
     #[test]
     fn star_allows_every_host_but_keeps_uri_checks() {
+        assert!(rules("*").is_any());
+        assert!(!rules("a.com,*.b.com").is_any());
         let origin = Origin::new(rules("*"), false).unwrap();
         assert!(origin.validate("https://any.random.host/v.mp4").is_ok());
         // The address filter is separate from host rules.

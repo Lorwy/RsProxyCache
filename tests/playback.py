@@ -1614,18 +1614,15 @@ unsized.ts
         self.assertEqual(self.get("0-9")[0], 400)
         self.assertEqual(self.origin.requests, [])
 
-    def test_star_allows_any_host_but_still_blocks_private_addresses(self):
+    def test_star_blocks_private_addresses_and_rejects_private_combination(self):
         self.start(origin_hosts="*", private=False)
         self.assertEqual(self.get("0-9")[0], 502)
         self.assertEqual(self.origin.requests, [])
         self.stop()
-        self.start(origin_hosts="*")
-        # A host outside the old exact allowlist now plays, including the
-        # redirect hop that the exact allowlist used to deny.
-        localhost = f"http://localhost:{self.origin.server_port}"
-        status, _, body = self.get("0-9", proxy_path="/rpc/v1/" + localhost + SIGNED_PATH)
-        self.assertEqual((status, body), (206, self.origin.data[:10]))
-        self.assertEqual(self.get("0-9", path="/denied-redirect")[2], self.origin.data[:10])
+        # Standalone startup refuses `*` together with private origins,
+        # before any network request: a limited private authorization must
+        # not widen to every network destination.
+        self.start_error({"RPC_ORIGIN_HOSTS": "*"}, "cannot be combined")
 
     def test_invalid_host_rules_fail_startup(self):
         for hosts, message in (
@@ -1634,6 +1631,8 @@ unsized.ts
             ("*.", "invalid wildcard host rule"),
             ("*.*.com", "invalid wildcard host rule"),
             ("", "must contain at least one host"),
+            # start_error defaults RPC_ALLOW_PRIVATE_ORIGINS=true.
+            ("*", "cannot be combined"),
         ):
             self.start_error({"RPC_ORIGIN_HOSTS": hosts}, message)
 

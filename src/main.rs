@@ -47,6 +47,15 @@ async fn main() -> Result<()> {
     let allow_private = setting("RPC_ALLOW_PRIVATE_ORIGINS", "false")
         .parse::<bool>()
         .context("invalid RPC_ALLOW_PRIVATE_ORIGINS")?;
+    // Standalone entries carry no instance signature: allowing every host
+    // AND private addresses would turn a limited private authorization into
+    // an open proxy for every network destination. Private origins keep
+    // exact or wildcard rules.
+    ensure!(
+        !(hosts.is_any() && allow_private),
+        "RPC_ORIGIN_HOSTS=* cannot be combined with RPC_ALLOW_PRIVATE_ORIGINS=true; \
+         keep exact or wildcard host rules for private origins"
+    );
     let header_config = setting("RPC_ORIGIN_HEADERS", "");
     let bindings = if header_config.trim().is_empty() {
         Vec::new()
