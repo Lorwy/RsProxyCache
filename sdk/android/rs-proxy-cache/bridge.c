@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <string.h>
 
-extern char *rpc_start(const char *, uint64_t, const char *);
+extern char *rpc_start(const char *, uint64_t, const char *, const char *, const char *);
 extern char *rpc_playback_url(const char *);
 extern char *rpc_download_start(const char *, uint64_t);
 extern char *rpc_download_progress(const char *);
@@ -37,15 +37,21 @@ static jstring java_string(JNIEnv *env, char *value) {
 }
 
 JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_ProxyCache_nativeStart(
-        JNIEnv *env, jclass type, jbyteArray directory, jlong capacity, jbyteArray hosts) {
+        JNIEnv *env, jclass type, jbyteArray directory, jlong capacity, jbyteArray hosts,
+        jbyteArray headers, jbyteArray scope) {
     jbyte *path = (*env)->GetByteArrayElements(env, directory, NULL);
     if (!path) return NULL;
     jbyte *list = (*env)->GetByteArrayElements(env, hosts, NULL);
+    jbyte *extra = headers ? (*env)->GetByteArrayElements(env, headers, NULL) : NULL;
+    jbyte *label = scope ? (*env)->GetByteArrayElements(env, scope, NULL) : NULL;
     char *error = NULL;
     if (list) {
-        error = rpc_start((const char *)path, (uint64_t)capacity, (const char *)list);
-        (*env)->ReleaseByteArrayElements(env, hosts, list, JNI_ABORT);
+        error = rpc_start((const char *)path, (uint64_t)capacity, (const char *)list,
+                          (const char *)extra, (const char *)label);
     }
+    if (label) (*env)->ReleaseByteArrayElements(env, scope, label, JNI_ABORT);
+    if (extra) (*env)->ReleaseByteArrayElements(env, headers, extra, JNI_ABORT);
+    if (list) (*env)->ReleaseByteArrayElements(env, hosts, list, JNI_ABORT);
     (*env)->ReleaseByteArrayElements(env, directory, path, JNI_ABORT);
     return java_string(env, error);
 }

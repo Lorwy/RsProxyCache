@@ -23,6 +23,7 @@ async fn main() -> Result<()> {
         bail!("usage: rs-proxy-cache [serve | clear SOURCE_URL]");
     }
     let dir = PathBuf::from(setting("RPC_CACHE_DIR", "./cache"));
+    let scope = setting("RPC_CACHE_SCOPE", "");
     let capacity = setting("RPC_CACHE_BYTES", "10737418240")
         .parse::<u64>()
         .context("invalid RPC_CACHE_BYTES")?;
@@ -31,7 +32,7 @@ async fn main() -> Result<()> {
             .next()
             .context("clear requires a complete source URL")?;
         ensure!(args.next().is_none(), "unexpected argument");
-        let cache = cache::Cache::open(dir, u64::MAX)?;
+        let cache = cache::Cache::open(dir, u64::MAX, &scope)?;
         cache.clear(&cache::key(&source));
         return Ok(());
     }
@@ -50,6 +51,19 @@ async fn main() -> Result<()> {
     let allow_private = setting("RPC_ALLOW_PRIVATE_ORIGINS", "false")
         .parse::<bool>()
         .context("invalid RPC_ALLOW_PRIVATE_ORIGINS")?;
+    let header_config = setting("RPC_ORIGIN_HEADERS", "");
+    let bindings = if header_config.trim().is_empty() {
+        Vec::new()
+    } else {
+        origin::Origin::parse_headers(&header_config).context("invalid RPC_ORIGIN_HEADERS")?
+    };
+    ensure!(
+        bindings.is_empty() || !scope.is_empty(),
+        "RPC_CACHE_SCOPE is required when RPC_ORIGIN_HEADERS is configured"
+    );
+    let origin_header_origins = bindings.len();
+    let origin_hosts = hosts.len();
+    let origin = origin::Origin::new(hosts, allow_private)?.with_headers(bindings);
 
     let parallelism = setting("RPC_DOWNLOAD_PARALLELISM", "2")
         .parse()
@@ -57,17 +71,13 @@ async fn main() -> Result<()> {
     let queue_capacity = setting("RPC_DOWNLOAD_QUEUE_CAPACITY", "16")
         .parse()
         .context("invalid RPC_DOWNLOAD_QUEUE_CAPACITY")?;
-    let origin_hosts = hosts.len();
     let cache_dir = dir.clone();
     let playback = Arc::new(
-        playback::Playback::new(
-            cache::Cache::open(dir, capacity)?,
-            origin::Origin::new(hosts, allow_private)?,
-        )
-        .with_download_limits(parallelism, queue_capacity)?,
+        playback::Playback::new(cache::Cache::open(dir, capacity, &scope)?, origin)
+            .with_download_limits(parallelism, queue_capacity)?,
     );
     let listener = TcpListener::bind(setting("RPC_LISTEN", "127.0.0.1:8080")).await?;
-    tracing::info!(listen = %listener.local_addr()?, cache_dir = %cache_dir.display(), capacity_bytes = capacity, origin_hosts, allow_private, "listening on configured address");
+    tracing::info!(listen = %listener.local_addr()?, cache_dir = %cache_dir.display(), capacity_bytes = capacity, origin_hosts, origin_header_origins, allow_private, "listening on configured address");
     Ok(rs_proxy_cache::serve(listener, playback).await?)
 }
 

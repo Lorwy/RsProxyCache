@@ -69,7 +69,7 @@ import RsProxyCache
 
 let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
     .appendingPathComponent("video")
-if let error = rpc_start(directory.path, 64 * 1024 * 1024, "media.example.com") {
+if let error = rpc_start(directory.path, 64 * 1024 * 1024, "media.example.com", nil, nil) {
     let message = String(cString: error)
     rpc_free_string(error)
     // 由宿主处理 message。
@@ -108,6 +108,20 @@ const address = ProxyCache.playbackUrl(sourceUrl);
 ```
 
 AVPlayer 可直接播放 HLS；源地址没有 `.m3u8` 后缀时由代理按源站内容类型识别。子列表、分片和密钥来自其他域名时，同样需要在启动时配置源站白名单。宿主关闭最后一个播放器后，可以在后台线程调用 `ProxyCache.close()`。启动或地址生成错误以异常抛出，由宿主管理；播放中的请求错误通过播放器报告。
+
+## 固定回源请求头
+
+源站要求 `Referer`、`User-Agent`、`Cookie` 或 `Authorization` 等固定请求头时，可在启动时把它们绑定到显式的 HTTPS 源站（`https://主机` 或 `https://主机:端口`）。每次请求和每一跳重定向都按 scheme、主机和端口重新匹配，只有精确命中的 HTTPS 源站才附加对应请求头；明文 HTTP 和未绑定目标一律不附加。命中目标的播放、HLS 播放列表、分片、密钥、离线下载与缺口补齐携带同一组值，语义与独立服务的 `RPC_ORIGIN_HEADERS` 一致。
+
+- Android：`ProxyCache.start(cacheDirectory, capacityBytes, originHosts, originHeaders, cacheScope)`，`originHeaders` 为 `Map<String, Map<String, String>>`（源站 → 请求头）；原有三参数重载不配置请求头。
+- HarmonyOS：`ProxyCache.start(cacheDirectory, capacityBytes, originHosts, originHeaders?, cacheScope?)`，`originHeaders` 为 `Record<string, Record<string, string>>`。
+- iOS：`rpc_start` 第四个参数 `headers_json` 传按源站绑定的 JSON 对象字符串，例如 `"{\"https://media.example.com\":{\"Referer\":\"https://app.example/\"}}"`；传 `NULL` 表示不配置。第五个参数 `cache_scope` 传作用域标签。
+
+`cacheScope` 是非敏感标签（例如账号标识）。非空作用域使用缓存根目录下的独立磁盘命名空间（`scoped/<作用域哈希>/`），缓存区间、整文件和已发布的离线内容都落在其中，与根目录布局和其他作用域互不可见，回滚到旧版 SDK 时旧加载器也看不到 scoped 数据。隔离以作用域标签为界：账号或授权范围变化（包括注销、移除凭据）时，宿主必须切换或清空 `cacheScope`，沿用原作用域不会自动失效，仍会命中旧凭据取回的内容；仅修改请求头配置也不会使同作用域的缓存失效。配置了请求头时必填。空作用域沿用根目录布局；无标记旧目录只能以空作用域继续复用。scoped 数据不会被旧版本自动清理，回收磁盘时手动删除对应命名空间目录。
+
+`capacityBytes` 按当前作用域的命名空间计算，不是整个缓存根目录的总上限：每个作用域（含空作用域的根目录）各有独立配额和 LRU，多个作用域并存时磁盘总占用可达各配额之和。
+
+请求头的值按凭据处理，避免写入日志。代理管理的请求头不可覆盖：`Host`、`Range`、`Accept-Encoding`、条件请求头（`If-*`）以及 `Connection`、`Content-Length`、`Transfer-Encoding` 等逐跳头，配置它们时启动失败。
 
 ## 离线缓存
 

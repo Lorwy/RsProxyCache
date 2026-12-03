@@ -20,7 +20,7 @@ struct Instance {
     port: u16,
 }
 
-fn start(dir: PathBuf, capacity: u64, hosts: &str) -> Result<()> {
+fn start(dir: PathBuf, capacity: u64, hosts: &str, headers: &str, scope: &str) -> Result<()> {
     let mut instance = INSTANCE.lock().unwrap();
     ensure!(instance.is_none(), "proxy is already started");
     let hosts: HashSet<_> = hosts
@@ -31,14 +31,23 @@ fn start(dir: PathBuf, capacity: u64, hosts: &str) -> Result<()> {
         .collect();
     ensure!(!hosts.is_empty(), "source hosts are required");
     ensure!(dir.is_absolute(), "cache path must be absolute");
-    let origin = Origin::new(hosts, false)?;
+    let bindings = if headers.trim().is_empty() {
+        Vec::new()
+    } else {
+        Origin::parse_headers(headers).context("invalid origin headers")?
+    };
+    ensure!(
+        bindings.is_empty() || !scope.is_empty(),
+        "a cache scope is required when origin headers are configured"
+    );
+    let origin = Origin::new(hosts, false)?.with_headers(bindings);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
     let listener = runtime.block_on(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
     let port = listener.local_addr()?.port();
-    let mut playback = Playback::new(Cache::open_recoverable(dir, capacity), origin);
+    let mut playback = Playback::new(Cache::open_recoverable(dir, capacity, scope)?, origin);
     playback.signing_key = Some(
         hmac::Key::generate(hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
             .map_err(|_| anyhow::anyhow!("could not generate playback signing key"))?,
@@ -130,16 +139,37 @@ mod ffi {
         crate::ohos_log::init();
     }
 
+    /// Starts the process-wide proxy. `headers` is an optional JSON object
+    /// keyed by explicit HTTPS origin, each value an object of fixed headers;
+    /// NULL or an empty string configures none. `scope` is a non-sensitive
+    /// cache scope label, required when headers are configured; NULL means
+    /// the empty scope.
     #[unsafe(no_mangle)]
     unsafe extern "C" fn rpc_start(
         directory: *const c_char,
         capacity: u64,
         hosts: *const c_char,
+        headers: *const c_char,
+        scope: *const c_char,
     ) -> *mut c_char {
         let result = (|| {
-            start(unsafe { input(directory)? }.into(), capacity, unsafe {
-                input(hosts)?
-            })
+            let headers = if headers.is_null() {
+                ""
+            } else {
+                unsafe { input(headers)? }
+            };
+            let scope = if scope.is_null() {
+                ""
+            } else {
+                unsafe { input(scope)? }
+            };
+            start(
+                unsafe { input(directory)? }.into(),
+                capacity,
+                unsafe { input(hosts)? },
+                headers,
+                scope,
+            )
         })();
         match result {
             Ok(()) => ptr::null_mut(),

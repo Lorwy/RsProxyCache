@@ -14,7 +14,21 @@ export class ProxyCache {
     rpc.enableAcceptanceLog();
   }
 
-  static start(cacheDirectory: string, capacityBytes: number, originHosts: string[]): void {
+  /**
+   * Starts the proxy. originHeaders optionally binds fixed headers to explicit
+   * HTTPS origins ("https://host" or "https://host:port"); every request and
+   * redirect hop is re-matched, and plain HTTP or unbound targets receive none
+   * of them. Values may be credentials; keep them out of logs. Headers managed
+   * by the proxy (Host, Range, Accept-Encoding, conditional and hop-by-hop
+   * headers) are rejected.
+   *
+   * cacheScope is a non-sensitive label (for example an account id) bound to
+   * the cache directory; it is required when originHeaders is non-empty.
+   * Reusing a directory under a different scope fails startup instead of
+   * serving content fetched under previous credentials.
+   */
+  static start(cacheDirectory: string, capacityBytes: number, originHosts: string[],
+               originHeaders?: Record<string, Record<string, string>>, cacheScope?: string): void {
     if (capacityBytes < 0) {
       throw new Error('Negative cache capacity');
     }
@@ -23,7 +37,9 @@ export class ProxyCache {
         throw new Error('Expected individual hosts');
       }
     }
-    const error: string | null = rpc.start(cacheDirectory, capacityBytes, originHosts.join(','));
+    const headers: string = JSON.stringify(originHeaders ?? {});
+    const error: string | null =
+      rpc.start(cacheDirectory, capacityBytes, originHosts.join(','), headers, cacheScope ?? '');
     if (error !== null) {
       throw new Error(error);
     }
