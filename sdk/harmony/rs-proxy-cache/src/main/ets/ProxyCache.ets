@@ -14,7 +14,15 @@ export class ProxyCache {
     rpc.enableAcceptanceLog();
   }
 
-  static start(cacheDirectory: string, capacityBytes: number, originHosts: string[]): void {
+  /**
+   * Starts the proxy. originHeaders optionally carries fixed headers sent on
+   * every origin request, including redirects, HLS resources and offline
+   * downloads. Values may be credentials; keep them out of logs. Headers
+   * managed by the proxy (Host, Range, Accept-Encoding, conditional and
+   * hop-by-hop headers) are rejected.
+   */
+  static start(cacheDirectory: string, capacityBytes: number, originHosts: string[],
+               originHeaders?: Record<string, string>): void {
     if (capacityBytes < 0) {
       throw new Error('Negative cache capacity');
     }
@@ -23,7 +31,8 @@ export class ProxyCache {
         throw new Error('Expected individual hosts');
       }
     }
-    const error: string | null = rpc.start(cacheDirectory, capacityBytes, originHosts.join(','));
+    const headers: string = JSON.stringify(originHeaders ?? {});
+    const error: string | null = rpc.start(cacheDirectory, capacityBytes, originHosts.join(','), headers);
     if (error !== null) {
       throw new Error(error);
     }

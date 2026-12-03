@@ -1,6 +1,6 @@
 import RsProxyCache
 
-if let error = rpc_start("/tmp/rpc", 1024, "example.com") {
+if let error = rpc_start("/tmp/rpc", 1024, "example.com", "{\"Referer\":\"https://app.example\"}") {
     rpc_free_string(error)
 }
 if let address = rpc_playback_url("https://example.com/video.mp4") {

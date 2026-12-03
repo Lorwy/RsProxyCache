@@ -1,4 +1,4 @@
-export const start: (directory: string, capacity: number, hosts: string) => string | null;
+export const start: (directory: string, capacity: number, hosts: string, headers?: string) => string | null;
 export const playbackUrl: (source: string) => string | null;
 export const downloadStart: (source: string, bandwidth: number) => string | null;
 export const downloadProgress: (source: string) => string | null;

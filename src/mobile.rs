@@ -20,7 +20,7 @@ struct Instance {
     port: u16,
 }
 
-fn start(dir: PathBuf, capacity: u64, hosts: &str) -> Result<()> {
+fn start(dir: PathBuf, capacity: u64, hosts: &str, headers: &str) -> Result<()> {
     let mut instance = INSTANCE.lock().unwrap();
     ensure!(instance.is_none(), "proxy is already started");
     let hosts: HashSet<_> = hosts
@@ -31,7 +31,11 @@ fn start(dir: PathBuf, capacity: u64, hosts: &str) -> Result<()> {
         .collect();
     ensure!(!hosts.is_empty(), "source hosts are required");
     ensure!(dir.is_absolute(), "cache path must be absolute");
-    let origin = Origin::new(hosts, false)?;
+    let mut origin = Origin::new(hosts, false)?;
+    if !headers.trim().is_empty() {
+        origin = origin
+            .with_headers(Origin::parse_headers(headers).context("invalid origin headers")?)?;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -130,16 +134,27 @@ mod ffi {
         crate::ohos_log::init();
     }
 
+    /// Starts the process-wide proxy. `headers` is an optional JSON object of
+    /// fixed origin headers; NULL or an empty string configures none.
     #[unsafe(no_mangle)]
     unsafe extern "C" fn rpc_start(
         directory: *const c_char,
         capacity: u64,
         hosts: *const c_char,
+        headers: *const c_char,
     ) -> *mut c_char {
         let result = (|| {
-            start(unsafe { input(directory)? }.into(), capacity, unsafe {
-                input(hosts)?
-            })
+            let headers = if headers.is_null() {
+                ""
+            } else {
+                unsafe { input(headers)? }
+            };
+            start(
+                unsafe { input(directory)? }.into(),
+                capacity,
+                unsafe { input(hosts)? },
+                headers,
+            )
         })();
         match result {
             Ok(()) => ptr::null_mut(),

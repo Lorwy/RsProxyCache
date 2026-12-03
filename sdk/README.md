@@ -69,7 +69,7 @@ import RsProxyCache
 
 let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
     .appendingPathComponent("video")
-if let error = rpc_start(directory.path, 64 * 1024 * 1024, "media.example.com") {
+if let error = rpc_start(directory.path, 64 * 1024 * 1024, "media.example.com", nil) {
     let message = String(cString: error)
     rpc_free_string(error)
     // 由宿主处理 message。
@@ -108,6 +108,16 @@ const address = ProxyCache.playbackUrl(sourceUrl);
 ```
 
 AVPlayer 可直接播放 HLS；源地址没有 `.m3u8` 后缀时由代理按源站内容类型识别。子列表、分片和密钥来自其他域名时，同样需要在启动时配置源站白名单。宿主关闭最后一个播放器后，可以在后台线程调用 `ProxyCache.close()`。启动或地址生成错误以异常抛出，由宿主管理；播放中的请求错误通过播放器报告。
+
+## 固定回源请求头
+
+源站要求 `Referer`、`User-Agent`、`Cookie` 或 `Authorization` 等固定请求头时，可在启动时配置一组固定回源请求头。它们随所有回源请求发送，包括重定向、HLS 播放列表、分片、密钥、离线下载与缺口补齐，语义与独立服务的 `RPC_ORIGIN_HEADERS` 一致。
+
+- Android：`ProxyCache.start(cacheDirectory, capacityBytes, originHosts, originHeaders)`，第四个参数为 `Map<String, String>`；原有三参数重载不配置请求头。
+- HarmonyOS：`ProxyCache.start(cacheDirectory, capacityBytes, originHosts, originHeaders)`，第四个参数为可选的 `Record<string, string>`。
+- iOS：`rpc_start` 第四个参数 `headers_json` 传 JSON 对象字符串，例如 `"{\"Referer\":\"https://app.example/\"}"`；传 `NULL` 表示不配置。
+
+请求头的值按凭据处理，避免写入日志。代理管理的请求头不可覆盖：`Host`、`Range`、`Accept-Encoding`、条件请求头（`If-*`）以及 `Connection`、`Content-Length`、`Transfer-Encoding` 等逐跳头，配置它们时启动失败。缓存仍按源地址区分；若不同请求头会取回不同内容，请为每组凭据使用独立的缓存目录。
 
 ## 离线缓存
 

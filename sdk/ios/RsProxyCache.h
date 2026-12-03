@@ -5,9 +5,12 @@
 extern "C" {
 #endif
 
-/* NULL means success. Release any returned error with rpc_free_string. */
+/* NULL means success. Release any returned error with rpc_free_string.
+ * headers_json is an optional JSON object of fixed headers sent on every
+ * origin request; pass NULL to configure none. */
 char * _Nullable rpc_start(const char * _Nonnull directory, uint64_t capacity,
-                           const char * _Nonnull hosts);
+                           const char * _Nonnull hosts,
+                           const char * _Nullable headers_json);
 /* NULL means the proxy is unavailable or the source is invalid or disallowed. */
 char * _Nullable rpc_playback_url(const char * _Nonnull source);
 /* Download calls return JSON owned by the caller. Free it with rpc_free_string. */

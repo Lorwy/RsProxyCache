@@ -2,7 +2,11 @@ package cn.gavinliu.rsproxycache;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+
+import org.json.JSONObject;
 
 /** Process-wide proxy. Perform startup and shutdown off the UI thread. */
 public final class ProxyCache {
@@ -11,12 +15,25 @@ public final class ProxyCache {
     private ProxyCache() {}
 
     public static void start(File cacheDirectory, long capacityBytes, List<String> originHosts) {
+        start(cacheDirectory, capacityBytes, originHosts, Collections.<String, String>emptyMap());
+    }
+
+    /**
+     * Starts the proxy with fixed headers sent on every origin request, including
+     * redirects, HLS resources and offline downloads. Values may be credentials;
+     * keep them out of logs. Headers managed by the proxy (Host, Range,
+     * Accept-Encoding, conditional and hop-by-hop headers) are rejected.
+     */
+    public static void start(File cacheDirectory, long capacityBytes, List<String> originHosts,
+            Map<String, String> originHeaders) {
         if (capacityBytes < 0) throw new IllegalArgumentException("Negative cache capacity");
         for (String host : originHosts) {
             if (host.contains(",")) throw new IllegalArgumentException("Expected individual hosts");
         }
+        byte[] headers = originHeaders.isEmpty()
+                ? null : utf8(new JSONObject(originHeaders).toString());
         String error = nativeStart(utf8(cacheDirectory.getAbsolutePath()), capacityBytes,
-                utf8(String.join(",", originHosts)));
+                utf8(String.join(",", originHosts)), headers);
         if (error != null) throw new IllegalStateException(error);
     }
 
@@ -51,7 +68,7 @@ public final class ProxyCache {
         return (value + "\0").getBytes(StandardCharsets.UTF_8);
     }
 
-    private static native String nativeStart(byte[] directory, long capacity, byte[] hosts);
+    private static native String nativeStart(byte[] directory, long capacity, byte[] hosts, byte[] headers);
     private static native String nativePlaybackUrl(byte[] source);
     private static native String nativeDownloadStart(byte[] source, long bandwidth);
     private static native String nativeDownloadProgress(byte[] source);
