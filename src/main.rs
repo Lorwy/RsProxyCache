@@ -1,4 +1,4 @@
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
 use rs_proxy_cache::{cache, origin, playback};
@@ -38,12 +38,8 @@ async fn main() -> Result<()> {
     }
     ensure!(args.next().is_none(), "unexpected argument");
 
-    let hosts: HashSet<_> = setting("RPC_ORIGIN_HOSTS", "")
-        .split(',')
-        .map(str::trim)
-        .filter(|host| !host.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
+    let hosts = origin::Origin::parse_hosts(&setting("RPC_ORIGIN_HOSTS", ""))
+        .context("invalid RPC_ORIGIN_HOSTS")?;
     ensure!(
         !hosts.is_empty(),
         "RPC_ORIGIN_HOSTS must contain at least one host"
