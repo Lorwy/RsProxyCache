@@ -24,19 +24,21 @@ RPC_ORIGIN_HOSTS=media.example.com,cdn.example.com cargo run --release --locked
 | `RPC_CACHE_BYTES` | `10737418240` | 缓存数据容量上限，单位为字节 |
 | `RPC_LOG_LEVEL` | `info` | 标准错误日志级别，支持 `error`、`warn`、`info`、`debug`、`trace`、`off` |
 | `RPC_ALLOW_PRIVATE_ORIGINS` | `false` | 允许连接白名单内的非公网源站，例如内网 NAS |
-| `RPC_ORIGIN_HEADERS` | 空 | JSON 对象，所有回源请求统一携带的固定回源请求头 |
+| `RPC_ORIGIN_HEADERS` | 空 | JSON 对象，按显式 HTTPS 源站绑定的固定回源请求头 |
+| `RPC_CACHE_SCOPE` | 空 | 非敏感缓存作用域标签，绑定到缓存目录；配置固定回源请求头时必填 |
 
-部分源站要求固定的请求头，例如 `Referer`、`User-Agent`、`Cookie` 或 `Authorization`。用 `RPC_ORIGIN_HEADERS` 配置一个 JSON 对象：
+部分源站要求固定的请求头，例如 `Referer`、`User-Agent`、`Cookie` 或 `Authorization`。用 `RPC_ORIGIN_HEADERS` 把它们绑定到显式的 HTTPS 源站（`https://主机` 或 `https://主机:端口`），并同时配置一个非敏感的缓存作用域：
 
 ```sh
-RPC_ORIGIN_HOSTS=media.example.com \
-RPC_ORIGIN_HEADERS='{"Referer":"https://app.example/","User-Agent":"MyApp/1.0"}' \
+RPC_ORIGIN_HOSTS=media.example.com,cdn.example.com \
+RPC_ORIGIN_HEADERS='{"https://media.example.com":{"Referer":"https://app.example/"},"https://cdn.example.com:8443":{"Cookie":"session=..."}}' \
+RPC_CACHE_SCOPE=account-a \
 cargo run --release --locked
 ```
 
-固定回源请求头随所有回源请求发送：播放、重定向、HLS 播放列表、分片和密钥、离线下载与缺口补齐。每次重定向仍重新校验源站允许列表，请求头只发往白名单内的源站。请求头的值按凭据处理，不写入日志。代理管理的请求头不可覆盖：`Host`、`Range`、`Accept-Encoding`、条件请求头（`If-*`）以及 `Connection`、`Content-Length`、`Transfer-Encoding` 等逐跳头，配置它们会在启动时报错。
+源站允许列表决定可以回源哪些目标，绑定单独决定哪些目标可以收到凭据：每次请求和每一跳重定向都按 scheme、主机和端口重新匹配，只有精确命中的 HTTPS 源站才附加对应的请求头；明文 HTTP 和未绑定的目标（包括白名单内的其他 CDN 或端口）一律不附加。命中目标的播放、HLS 播放列表、分片、密钥、离线下载与缺口补齐携带同一组值。多个源站需要同一凭据时逐源显式配置。请求头的值按凭据处理，日志只记录绑定源站数量，不记录名称和值。代理管理的请求头不可覆盖：`Host`、`Range`、`Accept-Encoding`、条件请求头（`If-*`）以及 `Connection`、`Content-Length`、`Transfer-Encoding` 等逐跳头，配置它们会在启动时报错。
 
-同一实例的所有请求共用一组固定回源请求头，缓存仍按源地址区分。若不同请求头会取回不同内容，请为每组凭据使用独立的缓存目录和实例。
+缓存作用域是非敏感标签（例如账号标识），写入缓存目录并与其绑定，覆盖缓存区间、整文件和已发布的离线内容。作用域变化（包括移除）时拒绝复用旧目录并报错，避免账号切换或注销后读到旧凭据取回的内容；此时请换用新目录或清空旧目录。配置了固定回源请求头时必须提供作用域。旧版本创建的无标记目录只能以空作用域继续复用。
 
 通过受控内网或本机入口部署。经过反向代理时保留原始路径和查询串，尤其是源地址的双斜杠、百分号编码和签名参数。若需对外提供 HTTPS，可在入口终止 TLS。源地址和代理播放地址都可能包含签名，应按凭据处理。
 

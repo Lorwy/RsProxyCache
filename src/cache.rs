@@ -198,6 +198,10 @@ pub enum Piece {
 pub struct Cache {
     dir: PathBuf,
     capacity: u64,
+    /// Non-sensitive caller label bound to this directory. A different label
+    /// (for example another account) must not reuse content fetched under
+    /// previous credentials.
+    scope: String,
     index: Mutex<Index>,
     /// Test seams, per instance so parallel tests on different caches never
     /// consume each other's hooks. They fire where an unknown-length whole
@@ -245,20 +249,30 @@ impl Drop for Reservation {
 }
 
 impl Cache {
-    pub fn open(dir: PathBuf, capacity: u64) -> Result<Arc<Self>> {
-        let index = Self::load_index(&dir, capacity)?;
-        Ok(Self::with_index(dir, capacity, index))
+    pub fn open(dir: PathBuf, capacity: u64, scope: &str) -> Result<Arc<Self>> {
+        let index = Self::load_index(&dir, capacity, scope)?;
+        Ok(Self::with_index(dir, capacity, index, scope))
     }
 
-    pub(crate) fn open_recoverable(dir: PathBuf, capacity: u64) -> Arc<Self> {
-        let index = Self::load_index(&dir, capacity).unwrap_or_else(|error| {
-            cache_warning("open_directory", &format_args!("{error:#}"));
-            Index::default()
-        });
-        Self::with_index(dir, capacity, index)
+    /// Opens the cache for an embedded proxy. Directory problems stay
+    /// recoverable (requests fall back to the origin), but a cache scope
+    /// mismatch is fatal: reusing another scope's directory could serve
+    /// content fetched under different credentials.
+    pub(crate) fn open_recoverable(dir: PathBuf, capacity: u64, scope: &str) -> Result<Arc<Self>> {
+        let index = match Self::load_index(&dir, capacity, scope) {
+            Ok(index) => index,
+            Err(error) if error.downcast_ref::<CacheScopeMismatch>().is_some() => {
+                return Err(error);
+            }
+            Err(error) => {
+                cache_warning("open_directory", &format_args!("{error:#}"));
+                Index::default()
+            }
+        };
+        Ok(Self::with_index(dir, capacity, index, scope))
     }
 
-    fn with_index(dir: PathBuf, capacity: u64, index: Index) -> Arc<Self> {
+    fn with_index(dir: PathBuf, capacity: u64, index: Index, scope: &str) -> Arc<Self> {
         tracing::debug!(
             intervals = index.entries.values().map(Vec::len).sum::<usize>(),
             bytes = index.size,
@@ -267,6 +281,7 @@ impl Cache {
         Arc::new(Self {
             dir,
             capacity,
+            scope: scope.to_owned(),
             index: Mutex::new(index),
             #[cfg(test)]
             whole_finish_race: Mutex::new(None),
@@ -275,7 +290,7 @@ impl Cache {
         })
     }
 
-    fn load_index(dir: &Path, capacity: u64) -> Result<Index> {
+    fn load_index(dir: &Path, capacity: u64, scope: &str) -> Result<Index> {
         let lease = DirectoryLease::acquire(dir)?;
         let mut index = Index {
             lease: Some(lease),
@@ -283,6 +298,7 @@ impl Cache {
         };
         let internal = dir.join(INTERNAL);
         ensure_directory(&internal)?;
+        check_scope(&internal, scope)?;
         for item in fs::read_dir(&internal)? {
             let path = item?.path();
             if path.extension().is_some_and(|ext| ext == "json") {
@@ -460,7 +476,7 @@ impl Cache {
             tracing::warn!("cache directory ownership lost");
             index.reset();
         }
-        match Self::load_index(&self.dir, self.capacity) {
+        match Self::load_index(&self.dir, self.capacity, &self.scope) {
             Ok(mut recovered) => {
                 recovered.next_version = index.next_version;
                 recovered.pins = std::mem::take(&mut index.pins);
@@ -1189,6 +1205,42 @@ fn ensure_directory(path: &Path) -> Result<()> {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct CacheScopeMismatch;
+
+impl std::fmt::Display for CacheScopeMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cache directory belongs to a different cache scope")
+    }
+}
+
+impl std::error::Error for CacheScopeMismatch {}
+
+/// Binds the directory to one cache scope, covering intervals, whole files
+/// and published content alike. A changed scope refuses the directory instead
+/// of silently serving content fetched under other credentials. A legacy
+/// directory with records but no marker can only be adopted unscoped.
+fn check_scope(internal: &Path, scope: &str) -> Result<()> {
+    let marker = internal.join("scope");
+    match fs::read_to_string(&marker) {
+        Ok(existing) => {
+            if existing != scope {
+                return Err(CacheScopeMismatch.into());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let legacy = fs::read_dir(internal)?
+                .any(|item| item.is_ok_and(|item| item.file_name() != "scope"));
+            if legacy && !scope.is_empty() {
+                return Err(CacheScopeMismatch.into());
+            }
+            fs::write(&marker, scope).context("write cache scope")?;
+        }
+        Err(error) => return Err(error).context("read cache scope"),
+    }
+    Ok(())
+}
+
 fn load(root: &Path, sidecar: &Path) -> Result<Entry> {
     let record: Record = serde_json::from_reader(File::open(sidecar)?)?;
     ensure!(key(&record.source) == record.key, "invalid cache key");
@@ -1565,7 +1617,7 @@ mod tests {
         let Some(root) = std::env::var_os("RPC_TEST_PUBLICATION_ROOT") else {
             return;
         };
-        let cache = Cache::open(root.into(), 4096).unwrap();
+        let cache = Cache::open(root.into(), 4096, "").unwrap();
         if std::env::var("RPC_TEST_PUBLICATION_TARGET").unwrap() == "master.m3u8" {
             observe_variant(&cache, SECOND);
         } else {
@@ -1580,7 +1632,7 @@ mod tests {
         for step in ["staged", "recorded", "installed", "indexed", "cleaned"] {
             let directory = tempfile::tempdir().unwrap();
             let root = directory.path();
-            let cache = Cache::open(root.to_owned(), 4096).unwrap();
+            let cache = Cache::open(root.to_owned(), 4096, "").unwrap();
             let version = cache
                 .adopt(SOURCE, metadata(Some("\"v1\"")), cache.refresh())
                 .unwrap();
@@ -1618,7 +1670,7 @@ mod tests {
             fs::remove_file(marker).unwrap();
 
             for _ in 0..2 {
-                let cache = Cache::open(root.to_owned(), 4096).unwrap();
+                let cache = Cache::open(root.to_owned(), 4096, "").unwrap();
                 let installed = matches!(step, "installed" | "indexed" | "cleaned");
                 if playlist {
                     let master = cache.published_playlist(MASTER).unwrap();
@@ -1642,7 +1694,10 @@ mod tests {
                 let entries = fs::read_dir(internal)
                     .unwrap()
                     .collect::<std::io::Result<Vec<_>>>()
-                    .unwrap();
+                    .unwrap()
+                    .into_iter()
+                    .filter(|entry| entry.file_name() != "scope")
+                    .collect::<Vec<_>>();
                 assert!(
                     entries.iter().all(|entry| !entry
                         .file_name()
@@ -1691,7 +1746,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_publications_respect_shared_capacity_and_held_readers() {
         let directory = tempfile::tempdir().unwrap();
-        let cache = Cache::open(directory.path().to_owned(), 150).unwrap();
+        let cache = Cache::open(directory.path().to_owned(), 150, "").unwrap();
         let other_source = "https://example.test/other.mp4";
         let mut metadata = metadata(Some("\"v1\""));
         metadata.size = 50;
@@ -1750,7 +1805,7 @@ mod tests {
     #[tokio::test]
     async fn plans_only_missing_bytes_around_matching_intervals() {
         let directory = tempfile::tempdir().unwrap();
-        let cache = Cache::open(directory.path().to_owned(), 1_024).unwrap();
+        let cache = Cache::open(directory.path().to_owned(), 1_024, "").unwrap();
         let metadata = metadata(Some("\"v1\""));
         let version = cache
             .adopt(SOURCE, metadata.clone(), cache.refresh())
@@ -1780,7 +1835,7 @@ mod tests {
     #[tokio::test]
     async fn does_not_combine_intervals_without_a_strong_validator() {
         let directory = tempfile::tempdir().unwrap();
-        let cache = Cache::open(directory.path().to_owned(), 1_024).unwrap();
+        let cache = Cache::open(directory.path().to_owned(), 1_024, "").unwrap();
         let metadata = metadata(None);
         let version = cache
             .adopt(SOURCE, metadata.clone(), cache.refresh())
@@ -1805,7 +1860,7 @@ mod tests {
         let preferred = host.join("video.mp4");
         fs::create_dir_all(&preferred).unwrap();
 
-        let cache = Cache::open(directory.path().to_owned(), 1_024).unwrap();
+        let cache = Cache::open(directory.path().to_owned(), 1_024, "").unwrap();
         let version = cache
             .adopt(SOURCE, metadata(Some("\"v1\"")), cache.refresh())
             .unwrap();
@@ -1825,7 +1880,7 @@ mod tests {
     #[tokio::test]
     async fn adopting_a_replacement_rejects_old_pending_writes() {
         let directory = tempfile::tempdir().unwrap();
-        let cache = Cache::open(directory.path().to_owned(), 1_024).unwrap();
+        let cache = Cache::open(directory.path().to_owned(), 1_024, "").unwrap();
         let old = metadata(Some("\"v1\""));
         let new = metadata(Some("\"v2\""));
         let version = cache.adopt(SOURCE, old.clone(), cache.refresh()).unwrap();
@@ -1854,7 +1909,7 @@ mod tests {
     #[tokio::test]
     async fn reserving_reclaims_quota_held_by_a_retired_whole_writer() {
         let directory = tempfile::tempdir().unwrap();
-        let cache = Cache::open(directory.path().to_owned(), 100).unwrap();
+        let cache = Cache::open(directory.path().to_owned(), 100, "").unwrap();
         let generation = cache.refresh();
         let mut old = metadata(Some("\"v1\""));
         old.size = 100;
@@ -1887,7 +1942,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_length_finish_does_not_retire_a_newer_published_version() {
         let directory = tempfile::tempdir().unwrap();
-        let cache = Cache::open(directory.path().to_owned(), 4096).unwrap();
+        let cache = Cache::open(directory.path().to_owned(), 4096, "").unwrap();
         let generation = cache.refresh();
         let mut old = metadata(Some("\"v1\""));
         old.size = 0; // origin omitted Content-Length
@@ -1920,7 +1975,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_length_publish_releases_its_staged_quota() {
         let directory = tempfile::tempdir().unwrap();
-        let cache = Cache::open(directory.path().to_owned(), 100).unwrap();
+        let cache = Cache::open(directory.path().to_owned(), 100, "").unwrap();
         let generation = cache.refresh();
         let mut unknown = metadata(Some("\"v1\""));
         unknown.size = 0; // origin omitted Content-Length
@@ -1942,7 +1997,7 @@ mod tests {
     #[tokio::test]
     async fn reserving_between_size_correction_and_commit_keeps_staged_quota() {
         let directory = tempfile::tempdir().unwrap();
-        let cache = Cache::open(directory.path().to_owned(), 100).unwrap();
+        let cache = Cache::open(directory.path().to_owned(), 100, "").unwrap();
         let generation = cache.refresh();
         let mut unknown = metadata(Some("\"v1\""));
         unknown.size = 0; // origin omitted Content-Length
@@ -1983,9 +2038,9 @@ mod tests {
     #[tokio::test]
     async fn whole_finish_hooks_are_isolated_per_cache_instance() {
         let dir_a = tempfile::tempdir().unwrap();
-        let a = Cache::open(dir_a.path().to_owned(), 100).unwrap();
+        let a = Cache::open(dir_a.path().to_owned(), 100, "").unwrap();
         let dir_b = tempfile::tempdir().unwrap();
-        let b = Cache::open(dir_b.path().to_owned(), 100).unwrap();
+        let b = Cache::open(dir_b.path().to_owned(), 100, "").unwrap();
         let gen_a = a.refresh();
         let gen_b = b.refresh();
         let mut unknown = metadata(Some("\"v1\""));
@@ -2029,5 +2084,33 @@ mod tests {
         whole_b.finish().await;
         assert!(*finish_fired.lock().unwrap());
         assert!(*commit_fired.lock().unwrap());
+    }
+
+    #[test]
+    fn cache_scope_change_refuses_the_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path().to_owned();
+        drop(Cache::open(dir.clone(), 4096, "account-a").unwrap());
+        // The same scope reopens; a different scope, or dropping the scope,
+        // must not reuse content fetched under the previous credentials.
+        drop(Cache::open(dir.clone(), 4096, "account-a").unwrap());
+        for scope in ["account-b", ""] {
+            let error = Cache::open(dir.clone(), 4096, scope).err().unwrap();
+            assert!(error.downcast_ref::<CacheScopeMismatch>().is_some(), "{scope}");
+            let error = Cache::open_recoverable(dir.clone(), 4096, scope).err().unwrap();
+            assert!(error.downcast_ref::<CacheScopeMismatch>().is_some(), "{scope}");
+        }
+    }
+
+    #[test]
+    fn legacy_directory_with_records_is_only_adopted_unscoped() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path().to_owned();
+        let internal = dir.join(INTERNAL);
+        fs::create_dir_all(&internal).unwrap();
+        fs::write(internal.join("record.json"), "{}").unwrap();
+        let error = Cache::open(dir.clone(), 4096, "account-a").err().unwrap();
+        assert!(error.downcast_ref::<CacheScopeMismatch>().is_some());
+        drop(Cache::open(dir, 4096, "").unwrap());
     }
 }

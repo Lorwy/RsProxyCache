@@ -158,7 +158,7 @@ class PlaybackTests(unittest.TestCase):
         self.addCleanup(self.stop)
 
     def start(self, capacity=1024, private=True, log_level="info", parallelism=2, queue_capacity=16,
-              origin_headers=None):
+              origin_headers=None, scope=None):
         self.proxy_log = Path(self.root) / "proxy.log"
         with self.proxy_log.open("wb") as log:
             self.proxy = subprocess.Popen(
@@ -169,6 +169,7 @@ class PlaybackTests(unittest.TestCase):
                      "RPC_CACHE_DIR": str(self.cache), "RPC_CACHE_BYTES": str(capacity),
                      "RPC_LOG_LEVEL": log_level,
                      "RPC_ORIGIN_HEADERS": json.dumps(origin_headers) if origin_headers is not None else "",
+                     "RPC_CACHE_SCOPE": scope if scope is not None else "",
                      "RPC_DOWNLOAD_PARALLELISM": str(parallelism),
                      "RPC_DOWNLOAD_QUEUE_CAPACITY": str(queue_capacity)},
                 stderr=log,
@@ -237,19 +238,21 @@ class PlaybackTests(unittest.TestCase):
         self.assertEqual(self.origin.requests, [])
         self.assertEqual(self.get(path=path)[:1], (200,))
 
-    def test_origin_headers_ride_every_origin_request(self):
-        headers = {"X-Rpc-Session": "token/a+b", "Referer": "https://app.example/play",
-                   "User-Agent": "RpcCacheTest/1.0"}
-        self.start(origin_headers=headers)
-        # The redirect hop and the redirected range both carry the headers.
-        self.assertEqual(self.get("0-99", path="/redirect")[2], bytes(range(100)))
-        # A later range fills the gap through a separate origin request.
-        self.assertEqual(self.get("100-199", path="/redirect")[2], bytes(range(100, 200)))
-        # HEAD probes another resource without any cached metadata.
-        self.assertEqual(self.get(path="/head.mp4", method="HEAD")[0], 200)
-        # Offline downloads fetch without any player request context.
-        offline = "/rpc/v1/offline/" + self.source + "/download/movie.mp4"
-        self.assertEqual(self.get(method="POST", proxy_path=offline)[0], 202)
+    def start_error(self, env, message):
+        log = Path(self.root) / "failure.log"
+        with log.open("wb") as sink:
+            proxy = subprocess.Popen(
+                [BINARY],
+                env={**os.environ, "RPC_LISTEN": "127.0.0.1:0",
+                     "RPC_ORIGIN_HOSTS": "127.0.0.1",
+                     "RPC_ALLOW_PRIVATE_ORIGINS": "true",
+                     "RPC_CACHE_DIR": str(self.cache), **env},
+                stderr=sink,
+            )
+            self.assertNotEqual(proxy.wait(timeout=5), 0, env)
+        self.assertIn(message, log.read_text(encoding="utf-8", errors="replace"))
+
+    def await_offline_completion(self, offline):
         deadline = time.monotonic() + 5
         while True:
             task = json.loads(self.get(proxy_path=offline)[2])
@@ -257,17 +260,34 @@ class PlaybackTests(unittest.TestCase):
                 break
             time.sleep(0.01)
         self.assertEqual(task["state"], "completed")
+
+    def test_origin_headers_stay_off_plain_http_and_unbound_targets(self):
+        # The allowlist permits this origin, but the bindings only authorize
+        # HTTPS targets. Every fetch here is plain HTTP, so none may carry the
+        # configured credentials, while playback and downloads still work.
+        headers = {"X-Rpc-Session": "token/a+b", "Cookie": "session=abc"}
+        bindings = {
+            "https://127.0.0.1": headers,
+            f"https://127.0.0.1:{self.origin.server_port}": headers,
+        }
+        self.start(origin_headers=bindings, scope="account-a")
+        self.assertEqual(self.get("0-99", path="/redirect")[2], bytes(range(100)))
+        self.assertEqual(self.get("100-199", path="/redirect")[2], bytes(range(100, 200)))
+        self.assertEqual(self.get(path="/head.mp4", method="HEAD")[0], 200)
+        offline = "/rpc/v1/offline/" + self.source + "/download/movie.mp4"
+        self.assertEqual(self.get(method="POST", proxy_path=offline)[0], 202)
+        self.await_offline_completion(offline)
         self.assertIn(("GET", SIGNED_PATH, "bytes=0-99"), self.origin.requests)
-        self.assertIn(("HEAD", "/head.mp4", None), self.origin.requests)
         self.assertGreaterEqual(len(self.origin.request_headers), 5)
         for received in self.origin.request_headers:
-            for name, value in headers.items():
-                self.assertEqual(received.get(name), value)
+            for name in headers:
+                self.assertIsNone(received.get(name))
             self.assertEqual(received.get("Accept-Encoding"), "identity")
 
-    def test_hls_origin_headers_cover_playlist_segments_and_keys(self):
-        headers = {"Cookie": "session=abc", "X-Rpc-Session": "token"}
-        self.start(origin_headers=headers)
+    def test_hls_origin_headers_stay_off_plain_http(self):
+        headers = {"Cookie": "session=abc"}
+        self.start(origin_headers={f"https://127.0.0.1:{self.origin.server_port}": headers},
+                   scope="account-a")
         self.origin.redirects["/show/entry.m3u8"] = "/show/index.m3u8"
         self.origin.resources["/show/index.m3u8"] = ("application/vnd.apple.mpegurl", b"""#EXTM3U
 #EXT-X-TARGETDURATION:4
@@ -286,30 +306,47 @@ clip.ts
         for expected in ("/show/entry.m3u8", "/show/index.m3u8", "/show/clip.ts", "/show/key?sig=x%2Fy"):
             self.assertIn(expected, paths)
         for received in self.origin.request_headers:
-            for name, value in headers.items():
-                self.assertEqual(received.get(name), value)
+            self.assertIsNone(received.get("Cookie"))
 
     def test_invalid_origin_headers_fail_startup(self):
-        for config, message in [
-            ('{"Host": "evil.example"}', "managed by the proxy"),
-            ('{"Range": "bytes=0-1"}', "managed by the proxy"),
-            ('{"Accept-Encoding": "gzip"}', "managed by the proxy"),
-            ('not json', "RPC_ORIGIN_HEADERS"),
-            ('{"X-Value": 1}', "strings"),
+        binding = '{"https://127.0.0.1":{"Cookie":"session=abc"}}'
+        for env, message in [
+            ({"RPC_ORIGIN_HEADERS": '{"http://127.0.0.1":{"Cookie":"x"}}', "RPC_CACHE_SCOPE": "s"},
+             "must use https"),
+            ({"RPC_ORIGIN_HEADERS": '{"https://127.0.0.1/path":{"Cookie":"x"}}', "RPC_CACHE_SCOPE": "s"},
+             "only scheme, host and port"),
+            ({"RPC_ORIGIN_HEADERS": '{"https://127.0.0.1":{"Host":"evil"}}', "RPC_CACHE_SCOPE": "s"},
+             "managed by the proxy"),
+            ({"RPC_ORIGIN_HEADERS": 'not json', "RPC_CACHE_SCOPE": "s"}, "RPC_ORIGIN_HEADERS"),
+            ({"RPC_ORIGIN_HEADERS": '{"https://127.0.0.1":{"Cookie":1}}', "RPC_CACHE_SCOPE": "s"},
+             "strings"),
+            ({"RPC_ORIGIN_HEADERS": binding, "RPC_CACHE_SCOPE": ""}, "RPC_CACHE_SCOPE"),
         ]:
-            with tempfile.TemporaryDirectory() as root:
-                log = Path(root) / "proxy.log"
-                with log.open("wb") as sink:
-                    proxy = subprocess.Popen(
-                        [BINARY],
-                        env={**os.environ, "RPC_LISTEN": "127.0.0.1:0",
-                             "RPC_ORIGIN_HOSTS": "127.0.0.1",
-                             "RPC_CACHE_DIR": str(Path(root) / "cache"),
-                             "RPC_ORIGIN_HEADERS": config},
-                        stderr=sink,
-                    )
-                    self.assertNotEqual(proxy.wait(timeout=5), 0, config)
-                self.assertIn(message, log.read_text(encoding="utf-8", errors="replace"))
+            self.start_error(env, message)
+
+    def test_cache_scope_change_refuses_reuse(self):
+        self.start(scope="account-a")
+        self.assertEqual(self.get("0-99")[2], bytes(range(100)))
+        self.stop()
+        # Another account, or dropping the scope, must not read content
+        # fetched under the previous credentials.
+        self.start_error({"RPC_CACHE_SCOPE": "account-b"}, "different cache scope")
+        self.start_error({"RPC_CACHE_SCOPE": ""}, "different cache scope")
+        self.start(scope="account-a")
+        self.origin.requests.clear()
+        self.assertEqual(self.get("0-99")[2], bytes(range(100)))
+        self.assertEqual(self.origin.requests, [])
+
+    def test_legacy_cache_directory_is_only_adopted_unscoped(self):
+        self.start()
+        self.assertEqual(self.get("0-99")[2], bytes(range(100)))
+        self.stop()
+        (self.cache / ".rpc" / "scope").unlink()
+        self.start_error({"RPC_CACHE_SCOPE": "account-a"}, "different cache scope")
+        self.start()
+        self.origin.requests.clear()
+        self.assertEqual(self.get("0-99")[2], bytes(range(100)))
+        self.assertEqual(self.origin.requests, [])
 
     def test_mp4_publishes_after_player_closes_first_range_early(self):
         self.start()
@@ -741,6 +778,7 @@ clip.ts
         self.cache = Path(self.root) / "write-failure-cache"
         self.start(capacity=400)
         store = self.cache / ".rpc"
+        (store / "scope").unlink()
         store.rmdir()
         store.write_text("blocks staging", encoding="utf-8")
         try:
@@ -1303,6 +1341,7 @@ unsized.ts
     def test_staging_failure_keeps_playing_and_later_caches(self):
         self.start()
         store = self.cache / ".rpc"
+        (store / "scope").unlink()
         store.rmdir()
         store.write_text("blocks staging", encoding="utf-8")
         try:
