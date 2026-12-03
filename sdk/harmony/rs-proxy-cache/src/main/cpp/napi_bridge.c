@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-extern char *rpc_start(const char *, uint64_t, const char *, const char *);
+extern char *rpc_start(const char *, uint64_t, const char *, const char *, const char *);
 extern char *rpc_playback_url(const char *);
 extern char *rpc_download_start(const char *, uint64_t);
 extern char *rpc_download_progress(const char *);
@@ -48,8 +48,8 @@ static napi_value string_or_null(napi_env env, char *value) {
 }
 
 static napi_value start(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value args[4];
+    size_t argc = 5;
+    napi_value args[5];
     napi_get_cb_info(env, info, &argc, args, NULL, NULL);
     if (argc < 3) {
         napi_throw_type_error(env, NULL, "expected directory, capacity and hosts");
@@ -65,8 +65,10 @@ static napi_value start(napi_env env, napi_callback_info info) {
         napi_throw_type_error(env, NULL, "expected string directory, non-negative capacity and string hosts");
         return NULL;
     }
-    /* Optional fourth argument: a JSON object of fixed origin headers. */
+    /* Optional fourth argument: a JSON object of fixed headers keyed by
+     * explicit HTTPS origin. Optional fifth: a non-sensitive cache scope. */
     char *headers = NULL;
+    char *scope = NULL;
     if (argc > 3) {
         headers = utf8_arg(env, args[3]);
         if (!headers) {
@@ -76,10 +78,21 @@ static napi_value start(napi_env env, napi_callback_info info) {
             return NULL;
         }
     }
-    char *error = rpc_start(directory, (uint64_t)capacity, hosts, headers);
+    if (argc > 4) {
+        scope = utf8_arg(env, args[4]);
+        if (!scope) {
+            free(directory);
+            free(hosts);
+            free(headers);
+            napi_throw_type_error(env, NULL, "cache scope must be a string");
+            return NULL;
+        }
+    }
+    char *error = rpc_start(directory, (uint64_t)capacity, hosts, headers, scope);
     free(directory);
     free(hosts);
     free(headers);
+    free(scope);
     return string_or_null(env, error);
 }
 

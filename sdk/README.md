@@ -69,7 +69,7 @@ import RsProxyCache
 
 let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
     .appendingPathComponent("video")
-if let error = rpc_start(directory.path, 64 * 1024 * 1024, "media.example.com", nil) {
+if let error = rpc_start(directory.path, 64 * 1024 * 1024, "media.example.com", nil, nil) {
     let message = String(cString: error)
     rpc_free_string(error)
     // 由宿主处理 message。
@@ -111,13 +111,15 @@ AVPlayer 可直接播放 HLS；源地址没有 `.m3u8` 后缀时由代理按源�
 
 ## 固定回源请求头
 
-源站要求 `Referer`、`User-Agent`、`Cookie` 或 `Authorization` 等固定请求头时，可在启动时配置一组固定回源请求头。它们随所有回源请求发送，包括重定向、HLS 播放列表、分片、密钥、离线下载与缺口补齐，语义与独立服务的 `RPC_ORIGIN_HEADERS` 一致。
+源站要求 `Referer`、`User-Agent`、`Cookie` 或 `Authorization` 等固定请求头时，可在启动时把它们绑定到显式的 HTTPS 源站（`https://主机` 或 `https://主机:端口`）。每次请求和每一跳重定向都按 scheme、主机和端口重新匹配，只有精确命中的 HTTPS 源站才附加对应请求头；明文 HTTP 和未绑定目标一律不附加。命中目标的播放、HLS 播放列表、分片、密钥、离线下载与缺口补齐携带同一组值，语义与独立服务的 `RPC_ORIGIN_HEADERS` 一致。
 
-- Android：`ProxyCache.start(cacheDirectory, capacityBytes, originHosts, originHeaders)`，第四个参数为 `Map<String, String>`；原有三参数重载不配置请求头。
-- HarmonyOS：`ProxyCache.start(cacheDirectory, capacityBytes, originHosts, originHeaders)`，第四个参数为可选的 `Record<string, string>`。
-- iOS：`rpc_start` 第四个参数 `headers_json` 传 JSON 对象字符串，例如 `"{\"Referer\":\"https://app.example/\"}"`；传 `NULL` 表示不配置。
+- Android：`ProxyCache.start(cacheDirectory, capacityBytes, originHosts, originHeaders, cacheScope)`，`originHeaders` 为 `Map<String, Map<String, String>>`（源站 → 请求头）；原有三参数重载不配置请求头。
+- HarmonyOS：`ProxyCache.start(cacheDirectory, capacityBytes, originHosts, originHeaders?, cacheScope?)`，`originHeaders` 为 `Record<string, Record<string, string>>`。
+- iOS：`rpc_start` 第四个参数 `headers_json` 传按源站绑定的 JSON 对象字符串，例如 `"{\"https://media.example.com\":{\"Referer\":\"https://app.example/\"}}"`；传 `NULL` 表示不配置。第五个参数 `cache_scope` 传作用域标签。
 
-请求头的值按凭据处理，避免写入日志。代理管理的请求头不可覆盖：`Host`、`Range`、`Accept-Encoding`、条件请求头（`If-*`）以及 `Connection`、`Content-Length`、`Transfer-Encoding` 等逐跳头，配置它们时启动失败。缓存仍按源地址区分；若不同请求头会取回不同内容，请为每组凭据使用独立的缓存目录。
+`cacheScope` 是非敏感标签（例如账号标识），写入缓存目录并与其绑定，覆盖缓存区间、整文件和已发布的离线内容。配置了请求头时必填；作用域变化（包括移除）时启动失败，避免账号切换或注销后读到旧凭据取回的内容，此时请换用新目录或清空旧目录。
+
+请求头的值按凭据处理，避免写入日志。代理管理的请求头不可覆盖：`Host`、`Range`、`Accept-Encoding`、条件请求头（`If-*`）以及 `Connection`、`Content-Length`、`Transfer-Encoding` 等逐跳头，配置它们时启动失败。
 
 ## 离线缓存
 

@@ -15,17 +15,25 @@ public final class ProxyCache {
     private ProxyCache() {}
 
     public static void start(File cacheDirectory, long capacityBytes, List<String> originHosts) {
-        start(cacheDirectory, capacityBytes, originHosts, Collections.<String, String>emptyMap());
+        start(cacheDirectory, capacityBytes, originHosts,
+                Collections.<String, Map<String, String>>emptyMap(), "");
     }
 
     /**
-     * Starts the proxy with fixed headers sent on every origin request, including
-     * redirects, HLS resources and offline downloads. Values may be credentials;
-     * keep them out of logs. Headers managed by the proxy (Host, Range,
+     * Starts the proxy with fixed headers bound to explicit HTTPS origins.
+     * originHeaders maps "https://host" or "https://host:port" to that origin's
+     * headers; every request and redirect hop is re-matched, and plain HTTP or
+     * unbound targets receive none of them. Values may be credentials; keep
+     * them out of logs. Headers managed by the proxy (Host, Range,
      * Accept-Encoding, conditional and hop-by-hop headers) are rejected.
+     *
+     * cacheScope is a non-sensitive label (for example an account id) bound to
+     * the cache directory; it is required when originHeaders is non-empty.
+     * Reusing a directory under a different scope fails startup instead of
+     * serving content fetched under previous credentials.
      */
     public static void start(File cacheDirectory, long capacityBytes, List<String> originHosts,
-            Map<String, String> originHeaders) {
+            Map<String, Map<String, String>> originHeaders, String cacheScope) {
         if (capacityBytes < 0) throw new IllegalArgumentException("Negative cache capacity");
         for (String host : originHosts) {
             if (host.contains(",")) throw new IllegalArgumentException("Expected individual hosts");
@@ -33,7 +41,7 @@ public final class ProxyCache {
         byte[] headers = originHeaders.isEmpty()
                 ? null : utf8(new JSONObject(originHeaders).toString());
         String error = nativeStart(utf8(cacheDirectory.getAbsolutePath()), capacityBytes,
-                utf8(String.join(",", originHosts)), headers);
+                utf8(String.join(",", originHosts)), headers, utf8(cacheScope));
         if (error != null) throw new IllegalStateException(error);
     }
 
@@ -68,7 +76,7 @@ public final class ProxyCache {
         return (value + "\0").getBytes(StandardCharsets.UTF_8);
     }
 
-    private static native String nativeStart(byte[] directory, long capacity, byte[] hosts, byte[] headers);
+    private static native String nativeStart(byte[] directory, long capacity, byte[] hosts, byte[] headers, byte[] scope);
     private static native String nativePlaybackUrl(byte[] source);
     private static native String nativeDownloadStart(byte[] source, long bandwidth);
     private static native String nativeDownloadProgress(byte[] source);
