@@ -50,6 +50,15 @@ async fn main() -> Result<()> {
     let allow_private = setting("RPC_ALLOW_PRIVATE_ORIGINS", "false")
         .parse::<bool>()
         .context("invalid RPC_ALLOW_PRIVATE_ORIGINS")?;
+    let header_config = setting("RPC_ORIGIN_HEADERS", "");
+    let headers = if header_config.trim().is_empty() {
+        http::HeaderMap::new()
+    } else {
+        origin::Origin::parse_headers(&header_config).context("invalid RPC_ORIGIN_HEADERS")?
+    };
+    let origin_headers = headers.len();
+    let origin_hosts = hosts.len();
+    let origin = origin::Origin::new(hosts, allow_private)?.with_headers(headers)?;
 
     let parallelism = setting("RPC_DOWNLOAD_PARALLELISM", "2")
         .parse()
@@ -57,17 +66,13 @@ async fn main() -> Result<()> {
     let queue_capacity = setting("RPC_DOWNLOAD_QUEUE_CAPACITY", "16")
         .parse()
         .context("invalid RPC_DOWNLOAD_QUEUE_CAPACITY")?;
-    let origin_hosts = hosts.len();
     let cache_dir = dir.clone();
     let playback = Arc::new(
-        playback::Playback::new(
-            cache::Cache::open(dir, capacity)?,
-            origin::Origin::new(hosts, allow_private)?,
-        )
-        .with_download_limits(parallelism, queue_capacity)?,
+        playback::Playback::new(cache::Cache::open(dir, capacity)?, origin)
+            .with_download_limits(parallelism, queue_capacity)?,
     );
     let listener = TcpListener::bind(setting("RPC_LISTEN", "127.0.0.1:8080")).await?;
-    tracing::info!(listen = %listener.local_addr()?, cache_dir = %cache_dir.display(), capacity_bytes = capacity, origin_hosts, allow_private, "listening on configured address");
+    tracing::info!(listen = %listener.local_addr()?, cache_dir = %cache_dir.display(), capacity_bytes = capacity, origin_hosts, origin_headers, allow_private, "listening on configured address");
     Ok(rs_proxy_cache::serve(listener, playback).await?)
 }
 

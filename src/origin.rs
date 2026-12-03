@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use http::{Method, Request, Response, Uri, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Uri, header};
 use http_body_util::Empty;
 use hyper::{body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
@@ -39,9 +39,36 @@ pub struct FinalTarget(pub String);
 #[derive(Clone)]
 pub(crate) struct FinalUrl(pub String);
 
+/// Headers the proxy manages per request or per connection. Configured
+/// origin headers must not override them: Host and Range follow the validated
+/// target and the requested bytes, Accept-Encoding must stay identity for the
+/// byte cache, conditional headers would change response semantics, and the
+/// rest are hop-by-hop.
+const MANAGED_HEADERS: &[&str] = &[
+    "host",
+    "range",
+    "accept-encoding",
+    "if-match",
+    "if-none-match",
+    "if-modified-since",
+    "if-unmodified-since",
+    "if-range",
+    "connection",
+    "content-length",
+    "transfer-encoding",
+    "keep-alive",
+    "te",
+    "trailer",
+    "upgrade",
+    "expect",
+    "proxy-authenticate",
+    "proxy-authorization",
+];
+
 pub struct Origin {
     hosts: HashSet<String>,
     allow_private: bool,
+    headers: HeaderMap,
     tls: TlsConnector,
 }
 
@@ -58,8 +85,43 @@ impl Origin {
         Ok(Self {
             hosts,
             allow_private,
+            headers: HeaderMap::new(),
             tls: TlsConnector::from(Arc::new(tls)),
         })
+    }
+
+    /// Parses a JSON object of header names to values, as accepted by
+    /// `RPC_ORIGIN_HEADERS` and the mobile SDK startup configuration.
+    pub fn parse_headers(json: &str) -> Result<HeaderMap> {
+        let object: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(json).context("origin headers must be a JSON object")?;
+        let mut headers = HeaderMap::with_capacity(object.len());
+        for (name, value) in object {
+            let value = value
+                .as_str()
+                .context("origin header values must be strings")?;
+            headers.insert(
+                HeaderName::from_bytes(name.as_bytes())
+                    .with_context(|| format!("invalid origin header name {name:?}"))?,
+                HeaderValue::from_str(value)
+                    .with_context(|| format!("invalid value for origin header {name:?}"))?,
+            );
+        }
+        Ok(headers)
+    }
+
+    /// Attaches fixed headers to every origin request: playback, redirects,
+    /// HLS resources, offline downloads and gap fills. Values may be
+    /// credentials; they are never logged.
+    pub fn with_headers(mut self, headers: HeaderMap) -> Result<Self> {
+        for name in headers.keys() {
+            ensure!(
+                !MANAGED_HEADERS.contains(&name.as_str()),
+                "origin header {name} is managed by the proxy"
+            );
+        }
+        self.headers = headers;
+        Ok(self)
     }
 
     pub fn validate(&self, source: &str) -> Result<Uri> {
@@ -165,6 +227,9 @@ impl Origin {
         if let Some(range) = range {
             request = request.header(header::RANGE, range);
         }
+        for (name, value) in &self.headers {
+            request = request.header(name, value);
+        }
         let request = request.body(Empty::new())?;
         if https {
             let name = ServerName::try_from(host.to_owned())?;
@@ -227,6 +292,67 @@ fn public(ip: IpAddr) -> bool {
                 && !(first == 0x2001 && (second < 0x0200 || second == 0x0db8))
                 && first != 0x2002
                 && first & 0xfff0 != 0x3ff0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn origin() -> Origin {
+        Origin::new(["media.example.com".to_owned()].into_iter().collect(), false).unwrap()
+    }
+
+    #[test]
+    fn parses_and_attaches_configured_origin_headers() {
+        let headers = Origin::parse_headers(
+            r#"{"Referer":"https://app.example/play","Cookie":"session=a/b"}"#,
+        )
+        .unwrap();
+        assert_eq!(headers.get("referer").unwrap(), "https://app.example/play");
+        assert_eq!(headers.get("cookie").unwrap(), "session=a/b");
+        let origin = origin().with_headers(headers).unwrap();
+        assert_eq!(origin.headers.len(), 2);
+    }
+
+    #[test]
+    fn empty_object_configures_no_origin_headers() {
+        let origin = origin()
+            .with_headers(Origin::parse_headers("{}").unwrap())
+            .unwrap();
+        assert!(origin.headers.is_empty());
+    }
+
+    #[test]
+    fn rejects_malformed_origin_header_config() {
+        for json in [
+            "[]",
+            "\"headers\"",
+            "{",
+            r#"{"Referer":1}"#,
+            r#"{"Bad Header":"x"}"#,
+            "{\"X-Value\":\"line\\nbreak\"}",
+        ] {
+            assert!(Origin::parse_headers(json).is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn rejects_managed_origin_headers() {
+        for name in [
+            "Host",
+            "range",
+            "Accept-Encoding",
+            "If-Range",
+            "If-None-Match",
+            "Connection",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Expect",
+        ] {
+            let headers = Origin::parse_headers(&format!("{{\"{name}\":\"x\"}}")).unwrap();
+            assert!(origin().with_headers(headers).is_err(), "{name}");
         }
     }
 }

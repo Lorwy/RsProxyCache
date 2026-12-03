@@ -41,6 +41,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
         state = self.server
         requested = self.headers.get("Range")
         state.requests.append((self.command, self.path, requested))
+        state.request_headers.append(self.headers)
         data, etag = state.data, state.etag
         if self.path == "/playable.mp4?sig=a%2Fb&z=1":
             data, etag = state.mp4, '"mp4"'
@@ -138,6 +139,7 @@ class PlaybackTests(unittest.TestCase):
         origin.resources = {}
         origin.redirects = {}
         origin.requests = []
+        origin.request_headers = []
         origin.transfers = []
         origin.transfer_lock = threading.Lock()
         origin.fail_range = None
@@ -155,7 +157,8 @@ class PlaybackTests(unittest.TestCase):
         self.proxy = None
         self.addCleanup(self.stop)
 
-    def start(self, capacity=1024, private=True, log_level="info", parallelism=2, queue_capacity=16):
+    def start(self, capacity=1024, private=True, log_level="info", parallelism=2, queue_capacity=16,
+              origin_headers=None):
         self.proxy_log = Path(self.root) / "proxy.log"
         with self.proxy_log.open("wb") as log:
             self.proxy = subprocess.Popen(
@@ -165,6 +168,7 @@ class PlaybackTests(unittest.TestCase):
                      "RPC_ALLOW_PRIVATE_ORIGINS": str(private).lower(),
                      "RPC_CACHE_DIR": str(self.cache), "RPC_CACHE_BYTES": str(capacity),
                      "RPC_LOG_LEVEL": log_level,
+                     "RPC_ORIGIN_HEADERS": json.dumps(origin_headers) if origin_headers is not None else "",
                      "RPC_DOWNLOAD_PARALLELISM": str(parallelism),
                      "RPC_DOWNLOAD_QUEUE_CAPACITY": str(queue_capacity)},
                 stderr=log,
@@ -232,6 +236,80 @@ class PlaybackTests(unittest.TestCase):
                 response.read()
         self.assertEqual(self.origin.requests, [])
         self.assertEqual(self.get(path=path)[:1], (200,))
+
+    def test_origin_headers_ride_every_origin_request(self):
+        headers = {"X-Rpc-Session": "token/a+b", "Referer": "https://app.example/play",
+                   "User-Agent": "RpcCacheTest/1.0"}
+        self.start(origin_headers=headers)
+        # The redirect hop and the redirected range both carry the headers.
+        self.assertEqual(self.get("0-99", path="/redirect")[2], bytes(range(100)))
+        # A later range fills the gap through a separate origin request.
+        self.assertEqual(self.get("100-199", path="/redirect")[2], bytes(range(100, 200)))
+        # HEAD probes another resource without any cached metadata.
+        self.assertEqual(self.get(path="/head.mp4", method="HEAD")[0], 200)
+        # Offline downloads fetch without any player request context.
+        offline = "/rpc/v1/offline/" + self.source + "/download/movie.mp4"
+        self.assertEqual(self.get(method="POST", proxy_path=offline)[0], 202)
+        deadline = time.monotonic() + 5
+        while True:
+            task = json.loads(self.get(proxy_path=offline)[2])
+            if task["state"] != "running" or time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+        self.assertEqual(task["state"], "completed")
+        self.assertIn(("GET", SIGNED_PATH, "bytes=0-99"), self.origin.requests)
+        self.assertIn(("HEAD", "/head.mp4", None), self.origin.requests)
+        self.assertGreaterEqual(len(self.origin.request_headers), 5)
+        for received in self.origin.request_headers:
+            for name, value in headers.items():
+                self.assertEqual(received.get(name), value)
+            self.assertEqual(received.get("Accept-Encoding"), "identity")
+
+    def test_hls_origin_headers_cover_playlist_segments_and_keys(self):
+        headers = {"Cookie": "session=abc", "X-Rpc-Session": "token"}
+        self.start(origin_headers=headers)
+        self.origin.redirects["/show/entry.m3u8"] = "/show/index.m3u8"
+        self.origin.resources["/show/index.m3u8"] = ("application/vnd.apple.mpegurl", b"""#EXTM3U
+#EXT-X-TARGETDURATION:4
+#EXT-X-KEY:METHOD=AES-128,URI="key?sig=x%2Fy",IV=0x00000000000000000000000000000001
+#EXTINF:4,
+clip.ts
+#EXT-X-ENDLIST
+""")
+        self.origin.resources["/show/clip.ts"] = ("video/mp2t", b"segment")
+        self.origin.resources["/show/key?sig=x%2Fy"] = ("application/octet-stream", b"0123456789abcdef")
+        _, _, playlist = self.get(path="/show/entry.m3u8")
+        key = re.findall(r'URI="([^"]+)"', playlist.decode())[0]
+        self.assertEqual(self.get(proxy_path=key)[2], b"0123456789abcdef")
+        self.assertEqual(self.get(proxy_path=playlist.decode().splitlines()[-2])[2], b"segment")
+        paths = [path for _, path, _ in self.origin.requests]
+        for expected in ("/show/entry.m3u8", "/show/index.m3u8", "/show/clip.ts", "/show/key?sig=x%2Fy"):
+            self.assertIn(expected, paths)
+        for received in self.origin.request_headers:
+            for name, value in headers.items():
+                self.assertEqual(received.get(name), value)
+
+    def test_invalid_origin_headers_fail_startup(self):
+        for config, message in [
+            ('{"Host": "evil.example"}', "managed by the proxy"),
+            ('{"Range": "bytes=0-1"}', "managed by the proxy"),
+            ('{"Accept-Encoding": "gzip"}', "managed by the proxy"),
+            ('not json', "RPC_ORIGIN_HEADERS"),
+            ('{"X-Value": 1}', "strings"),
+        ]:
+            with tempfile.TemporaryDirectory() as root:
+                log = Path(root) / "proxy.log"
+                with log.open("wb") as sink:
+                    proxy = subprocess.Popen(
+                        [BINARY],
+                        env={**os.environ, "RPC_LISTEN": "127.0.0.1:0",
+                             "RPC_ORIGIN_HOSTS": "127.0.0.1",
+                             "RPC_CACHE_DIR": str(Path(root) / "cache"),
+                             "RPC_ORIGIN_HEADERS": config},
+                        stderr=sink,
+                    )
+                    self.assertNotEqual(proxy.wait(timeout=5), 0, config)
+                self.assertIn(message, log.read_text(encoding="utf-8", errors="replace"))
 
     def test_mp4_publishes_after_player_closes_first_range_early(self):
         self.start()
