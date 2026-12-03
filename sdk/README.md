@@ -117,7 +117,9 @@ AVPlayer 可直接播放 HLS；源地址没有 `.m3u8` 后缀时由代理按源�
 - HarmonyOS：`ProxyCache.start(cacheDirectory, capacityBytes, originHosts, originHeaders?, cacheScope?)`，`originHeaders` 为 `Record<string, Record<string, string>>`。
 - iOS：`rpc_start` 第四个参数 `headers_json` 传按源站绑定的 JSON 对象字符串，例如 `"{\"https://media.example.com\":{\"Referer\":\"https://app.example/\"}}"`；传 `NULL` 表示不配置。第五个参数 `cache_scope` 传作用域标签。
 
-`cacheScope` 是非敏感标签（例如账号标识）。非空作用域使用缓存根目录下的独立磁盘命名空间（`scoped/<作用域哈希>/`），缓存区间、整文件和已发布的离线内容都落在其中，与根目录布局和其他作用域互不可见：切换账号、注销或移除凭据不会读到旧凭据取回的内容，回滚到旧版 SDK 时旧加载器也看不到 scoped 数据。配置了请求头时必填。空作用域沿用根目录布局；无标记旧目录只能以空作用域继续复用。scoped 数据不会被旧版本自动清理，回收磁盘时手动删除对应命名空间目录。
+`cacheScope` 是非敏感标签（例如账号标识）。非空作用域使用缓存根目录下的独立磁盘命名空间（`scoped/<作用域哈希>/`），缓存区间、整文件和已发布的离线内容都落在其中，与根目录布局和其他作用域互不可见，回滚到旧版 SDK 时旧加载器也看不到 scoped 数据。隔离以作用域标签为界：账号或授权范围变化（包括注销、移除凭据）时，宿主必须切换或清空 `cacheScope`，沿用原作用域不会自动失效，仍会命中旧凭据取回的内容；仅修改请求头配置也不会使同作用域的缓存失效。配置了请求头时必填。空作用域沿用根目录布局；无标记旧目录只能以空作用域继续复用。scoped 数据不会被旧版本自动清理，回收磁盘时手动删除对应命名空间目录。
+
+`capacityBytes` 按当前作用域的命名空间计算，不是整个缓存根目录的总上限：每个作用域（含空作用域的根目录）各有独立配额和 LRU，多个作用域并存时磁盘总占用可达各配额之和。
 
 请求头的值按凭据处理，避免写入日志。代理管理的请求头不可覆盖：`Host`、`Range`、`Accept-Encoding`、条件请求头（`If-*`）以及 `Connection`、`Content-Length`、`Transfer-Encoding` 等逐跳头，配置它们时启动失败。
 
