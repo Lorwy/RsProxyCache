@@ -79,6 +79,19 @@ sh sdk/ios/build.sh
 sh sdk/ios/verify-link.sh
 ```
 
+### iOS 示例 App
+
+先在仓库根目录运行 `sh sdk/ios/build.sh` 生成 XCFramework，再用 Xcode 打开 [RsProxyCacheExample.xcodeproj](ios/RsProxyCacheExample.xcodeproj)。选择模拟器运行；真机运行需要在 Xcode 中配置自己的签名团队。示例使用 AVPlayer，可输入 HTTP(S) MP4 或 HLS 点播地址，额外域名以逗号分隔。点击 **Play through proxy** 起播，可通过播放器控件跳转；页面提供离线下载、进度查询、取消及缓存文件浏览。重新播放会关闭并重新启动进程内代理，离线任务会随代理关闭；播放器切到后台时暂停。
+
+模拟器无签名构建：
+
+```sh
+xcodebuild -project sdk/ios/RsProxyCacheExample.xcodeproj -scheme RsProxyCacheExample \
+  -sdk iphonesimulator -configuration Debug CODE_SIGNING_ALLOWED=NO build
+```
+
+验证缓存复用时，使用同一源地址完整下载后，关闭模拟器网络并重新启动 App，重新输入相同地址播放、拖动。AES-128 HLS 的播放列表及密钥仍需回源；源站和所有跨域重定向、HLS 资源域名都要加入白名单。示例的缓存容量为 64 MiB，待下载资源须小于容量。页面展示的是本机缓存文件，包括内部索引；不应手动修改这些文件。
+
 将 `target/sdk/RsProxyCache.xcframework` 链接到 Swift 工程。最低版本为 iOS 15，支持 arm64 真机与 arm64、x86_64 模拟器。它是静态 XCFramework，在 Xcode 中选择 **Do Not Embed**。链接检查覆盖三个架构及移动端播放接口。
 
 ```swift
