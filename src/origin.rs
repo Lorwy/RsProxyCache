@@ -91,12 +91,16 @@ impl Origin {
                 webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
             ))
             .with_no_client_auth();
-        Ok(Self {
+        Ok(Self::with_client_config(hosts, allow_private, tls))
+    }
+
+    fn with_client_config(hosts: HashSet<String>, allow_private: bool, tls: ClientConfig) -> Self {
+        Self {
             hosts,
             allow_private,
             headers: Vec::new(),
             tls: TlsConnector::from(Arc::new(tls)),
-        })
+        }
     }
 
     /// Parses a JSON object keyed by explicit HTTPS origin (`https://host` or
@@ -463,5 +467,124 @@ mod tests {
                 .headers_for(&"https://media.example.com/v.mp4".parse().unwrap())
                 .is_none()
         );
+    }
+
+    /// Test-only loopback PKI (valid until 2126): a CA trusted by the client
+    /// and a server leaf with IP SAN 127.0.0.1, used only by the HTTPS test.
+    const LOOPBACK_CA: &[u8] = include_bytes!("../tests/fixtures/https-loopback-ca.der");
+    const LOOPBACK_CERT: &[u8] = include_bytes!("../tests/fixtures/https-loopback-cert.der");
+    const LOOPBACK_KEY: &[u8] = include_bytes!("../tests/fixtures/https-loopback-key.der");
+
+    /// Spawns a real TLS origin on loopback that records received headers.
+    /// `/redirect` answers 302 to `redirect` when one is configured.
+    async fn spawn_https_origin(
+        redirect: Option<String>,
+    ) -> (u16, Arc<std::sync::Mutex<Vec<(String, HeaderMap)>>>) {
+        let cert = rustls::pki_types::CertificateDer::from(LOOPBACK_CERT.to_vec());
+        let key = rustls::pki_types::PrivateKeyDer::try_from(LOOPBACK_KEY).unwrap();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = records.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let log = log.clone();
+                let redirect = redirect.clone();
+                tokio::spawn(async move {
+                    let Ok(stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+                        let log = log.clone();
+                        let redirect = redirect.clone();
+                        async move {
+                            let path = request.uri().path().to_owned();
+                            log.lock().unwrap().push((path.clone(), request.headers().clone()));
+                            let response = if path == "/redirect" {
+                                Response::builder()
+                                    .status(302)
+                                    .header(header::LOCATION, redirect.unwrap())
+                                    .body(http_body_util::Full::new(bytes::Bytes::new()))
+                                    .unwrap()
+                            } else {
+                                Response::builder()
+                                    .status(200)
+                                    .header(header::CONTENT_LENGTH, 2)
+                                    .body(http_body_util::Full::new(bytes::Bytes::from_static(b"ok")))
+                                    .unwrap()
+                            };
+                            Ok::<_, std::convert::Infallible>(response)
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        (port, records)
+    }
+
+    #[tokio::test]
+    async fn https_origin_receives_bound_headers_and_redirects_rematch() {
+        let (other_port, other_log) = spawn_https_origin(None).await;
+        let (port, log) =
+            spawn_https_origin(Some(format!("https://127.0.0.1:{other_port}/final"))).await;
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(LOOPBACK_CA.to_vec()))
+            .unwrap();
+        let origin = Origin::with_client_config(
+            ["127.0.0.1".to_owned()].into_iter().collect(),
+            true,
+            ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+        .with_headers(
+            Origin::parse_headers(&format!(
+                "{{\"https://127.0.0.1:{port}\":{{\"Cookie\":\"session=abc\"}}}}"
+            ))
+            .unwrap(),
+        );
+
+        // A direct fetch over real TLS delivers the bound credential.
+        let response = origin
+            .fetch(&format!("https://127.0.0.1:{port}/v.mp4"), Method::GET, None)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        {
+            let entries = log.lock().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].1.get("cookie").unwrap(), "session=abc");
+        }
+
+        // The redirect hop carries the credential to the bound origin only;
+        // the unbound port on the same host receives none of it.
+        let response = origin
+            .fetch(&format!("https://127.0.0.1:{port}/redirect"), Method::GET, None)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        {
+            let entries = log.lock().unwrap();
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[1].0, "/redirect");
+            assert_eq!(entries[1].1.get("cookie").unwrap(), "session=abc");
+        }
+        let other = other_log.lock().unwrap();
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].0, "/final");
+        assert!(other[0].1.get("cookie").is_none());
     }
 }
