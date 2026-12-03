@@ -2157,7 +2157,9 @@ mod tests {
         fs::write(namespace.join(INTERNAL).join("scope"), "account-b").unwrap();
         let error = Cache::open(root.clone(), 4096, "account-a").err().unwrap();
         assert!(error.downcast_ref::<CacheScopeMismatch>().is_some());
-        let error = Cache::open_recoverable(root, 4096, "account-a").err().unwrap();
+        let error = Cache::open_recoverable(root, 4096, "account-a")
+            .err()
+            .unwrap();
         assert!(error.downcast_ref::<CacheScopeMismatch>().is_some());
     }
 }
