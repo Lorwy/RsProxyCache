@@ -33,7 +33,7 @@ RPC_ORIGIN_HOSTS=media.example.com,cdn.example.com cargo run --release --locked
 - `*.example.com`：按点边界匹配任意层级子域（`a.example.com`、`a.b.example.com`），不含裸域 `example.com`，也不会命中 `evilexample.com`；需要裸域时两条都配。通配只允许最左侧一个 `*.`，其余位置出现 `*` 会在启动时报错。
 - `*`：放行全部主机，必须单独配置，不能与其他规则混写。
 
-每一跳重定向都重新校验主机规则。`*` 只放宽主机白名单：scheme、userinfo 检查与公网地址过滤照常生效，`RPC_ALLOW_PRIVATE_ORIGINS` 仍默认拒绝内网地址。独立部署时配置 `*` 意味着本机任何进程都能通过代理访问公网内容，请仅在受控入口或内嵌代理（播放地址带实例签名）场景使用。302 调度到不可枚举节点域名的 CDN 业务可配置 `*`；注意缓存复用仍按重定向后的最终源地址判定内容身份，落点签名每次变化时不会命中旧缓存。
+每一跳重定向都重新校验主机规则。`*` 只放宽主机白名单：scheme、userinfo 检查与公网地址过滤照常生效，`RPC_ALLOW_PRIVATE_ORIGINS` 仍默认拒绝内网地址。独立部署时配置 `*` 意味着本机任何进程都能通过代理访问公网内容，请仅在受控入口或内嵌代理（播放地址带实例签名）场景使用。302 调度到不可枚举节点域名的 CDN 业务可配置 `*`。缓存行为注意：完整缓存的重播不回源、照常命中；补齐缺口时按重定向后的最终源地址与强 `ETag` 判定内容身份，落点签名变化会使部分缓存作废重下。
 
 部分源站要求固定的请求头，例如 `Referer`、`User-Agent`、`Cookie` 或 `Authorization`。用 `RPC_ORIGIN_HEADERS` 把它们绑定到显式的 HTTPS 源站（`https://主机` 或 `https://主机:端口`），并同时配置一个非敏感的缓存作用域：
 
