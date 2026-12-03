@@ -250,6 +250,7 @@ impl Drop for Reservation {
 
 impl Cache {
     pub fn open(dir: PathBuf, capacity: u64, scope: &str) -> Result<Arc<Self>> {
+        let dir = scoped_dir(dir, scope);
         let index = Self::load_index(&dir, capacity, scope)?;
         Ok(Self::with_index(dir, capacity, index, scope))
     }
@@ -259,6 +260,7 @@ impl Cache {
     /// mismatch is fatal: reusing another scope's directory could serve
     /// content fetched under different credentials.
     pub(crate) fn open_recoverable(dir: PathBuf, capacity: u64, scope: &str) -> Result<Arc<Self>> {
+        let dir = scoped_dir(dir, scope);
         let index = match Self::load_index(&dir, capacity, scope) {
             Ok(index) => index,
             Err(error) if error.downcast_ref::<CacheScopeMismatch>().is_some() => {
@@ -1216,6 +1218,18 @@ impl std::fmt::Display for CacheScopeMismatch {
 
 impl std::error::Error for CacheScopeMismatch {}
 
+/// A non-empty scope lives in its own disk namespace under the root, so an
+/// older loader — which only reads the root layout — never sees scoped
+/// records or published files (rollback boundary, ADR 0008). The namespace
+/// name is the hash of the scope label; the raw label is recorded inside.
+fn scoped_dir(dir: PathBuf, scope: &str) -> PathBuf {
+    if scope.is_empty() {
+        dir
+    } else {
+        dir.join("scoped").join(key(scope))
+    }
+}
+
 /// Binds the directory to one cache scope, covering intervals, whole files
 /// and published content alike. A changed scope refuses the directory instead
 /// of silently serving content fetched under other credentials. A legacy
@@ -2087,30 +2101,63 @@ mod tests {
     }
 
     #[test]
-    fn cache_scope_change_refuses_the_directory() {
+    fn scoped_caches_live_in_separate_disk_namespaces() {
         let directory = tempfile::tempdir().unwrap();
-        let dir = directory.path().to_owned();
-        drop(Cache::open(dir.clone(), 4096, "account-a").unwrap());
-        // The same scope reopens; a different scope, or dropping the scope,
-        // must not reuse content fetched under the previous credentials.
-        drop(Cache::open(dir.clone(), 4096, "account-a").unwrap());
-        for scope in ["account-b", ""] {
-            let error = Cache::open(dir.clone(), 4096, scope).err().unwrap();
-            assert!(error.downcast_ref::<CacheScopeMismatch>().is_some(), "{scope}");
-            let error = Cache::open_recoverable(dir.clone(), 4096, scope).err().unwrap();
-            assert!(error.downcast_ref::<CacheScopeMismatch>().is_some(), "{scope}");
-        }
+        let root = directory.path().to_owned();
+        let a = Cache::open(root.clone(), 4096, "account-a").unwrap();
+        let b = Cache::open(root.clone(), 4096, "account-b").unwrap();
+        let unscoped = Cache::open(root.clone(), 4096, "").unwrap();
+        // Each scope owns a distinct namespace; the root layout stays unscoped
+        // and remains the only thing an older loader can see.
+        assert_ne!(a.dir, b.dir);
+        assert_eq!(unscoped.dir, root);
+        assert!(a.dir.starts_with(root.join("scoped")));
+        assert!(b.dir.starts_with(root.join("scoped")));
+        assert_eq!(
+            fs::read_to_string(a.dir.join(INTERNAL).join("scope")).unwrap(),
+            "account-a"
+        );
+        assert_eq!(
+            fs::read_to_string(unscoped.dir.join(INTERNAL).join("scope")).unwrap(),
+            ""
+        );
+        let a_dir = a.dir.clone();
+        drop(a);
+        drop(b);
+        drop(unscoped);
+        // The same scope reopens its own namespace.
+        let again = Cache::open(root, 4096, "account-a").unwrap();
+        assert_eq!(again.dir, a_dir);
     }
 
     #[test]
-    fn legacy_directory_with_records_is_only_adopted_unscoped() {
+    fn legacy_root_records_stay_invisible_to_scoped_caches() {
         let directory = tempfile::tempdir().unwrap();
-        let dir = directory.path().to_owned();
-        let internal = dir.join(INTERNAL);
+        let root = directory.path().to_owned();
+        let internal = root.join(INTERNAL);
         fs::create_dir_all(&internal).unwrap();
         fs::write(internal.join("record.json"), "{}").unwrap();
-        let error = Cache::open(dir.clone(), 4096, "account-a").err().unwrap();
+        // A scoped cache starts fresh in its own namespace and never adopts
+        // or removes the legacy root content.
+        let scoped = Cache::open(root.clone(), 4096, "account-a").unwrap();
+        assert!(scoped.index.lock().unwrap().entries.is_empty());
+        assert!(internal.join("record.json").is_file());
+        assert!(!internal.join("scope").exists());
+        drop(scoped);
+        // The unscoped root keeps its legacy adoption rule.
+        drop(Cache::open(root, 4096, "").unwrap());
+    }
+
+    #[test]
+    fn namespace_marker_mismatch_refuses_the_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_owned();
+        let namespace = root.join("scoped").join(key("account-a"));
+        fs::create_dir_all(namespace.join(INTERNAL)).unwrap();
+        fs::write(namespace.join(INTERNAL).join("scope"), "account-b").unwrap();
+        let error = Cache::open(root.clone(), 4096, "account-a").err().unwrap();
         assert!(error.downcast_ref::<CacheScopeMismatch>().is_some());
-        drop(Cache::open(dir, 4096, "").unwrap());
+        let error = Cache::open_recoverable(root, 4096, "account-a").err().unwrap();
+        assert!(error.downcast_ref::<CacheScopeMismatch>().is_some());
     }
 }

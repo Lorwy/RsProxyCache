@@ -324,25 +324,43 @@ clip.ts
         ]:
             self.start_error(env, message)
 
-    def test_cache_scope_change_refuses_reuse(self):
+    def test_cache_scope_switch_isolates_namespaces(self):
         self.start(scope="account-a")
         self.assertEqual(self.get("0-99")[2], bytes(range(100)))
         self.stop()
-        # Another account, or dropping the scope, must not read content
-        # fetched under the previous credentials.
-        self.start_error({"RPC_CACHE_SCOPE": "account-b"}, "different cache scope")
-        self.start_error({"RPC_CACHE_SCOPE": ""}, "different cache scope")
+        self.assertTrue((self.cache / "scoped").is_dir())
+        # Another account starts fresh in its own namespace and refetches.
+        self.start(scope="account-b")
+        self.origin.requests.clear()
+        self.assertEqual(self.get("0-99")[2], bytes(range(100)))
+        self.assertNotEqual(self.origin.requests, [])
+        self.stop()
+        # Returning to the first scope hits its own cached bytes.
         self.start(scope="account-a")
         self.origin.requests.clear()
         self.assertEqual(self.get("0-99")[2], bytes(range(100)))
         self.assertEqual(self.origin.requests, [])
+        self.stop()
+        # The root layout stays unscoped: an unscoped instance (or an older
+        # loader reading the root) sees none of the scoped data.
+        self.start()
+        self.origin.requests.clear()
+        self.assertEqual(self.get("0-99")[2], bytes(range(100)))
+        self.assertNotEqual(self.origin.requests, [])
 
-    def test_legacy_cache_directory_is_only_adopted_unscoped(self):
+    def test_legacy_root_cache_stays_invisible_to_scoped_instance(self):
         self.start()
         self.assertEqual(self.get("0-99")[2], bytes(range(100)))
         self.stop()
         (self.cache / ".rpc" / "scope").unlink()
-        self.start_error({"RPC_CACHE_SCOPE": "account-a"}, "different cache scope")
+        # A scoped instance neither adopts nor removes the legacy root data.
+        self.start(scope="account-a")
+        self.origin.requests.clear()
+        self.assertEqual(self.get("0-99")[2], bytes(range(100)))
+        self.assertNotEqual(self.origin.requests, [])
+        self.assertFalse((self.cache / ".rpc" / "scope").exists())
+        self.stop()
+        # The unscoped root keeps its legacy adoption rule and cached bytes.
         self.start()
         self.origin.requests.clear()
         self.assertEqual(self.get("0-99")[2], bytes(range(100)))
