@@ -104,4 +104,4 @@ sh tests/verify.sh --full   # 另跑真实媒体解码和跳转，需要 PATH �
 
 ## 移动端 SDK
 
-Android AAR、HarmonyOS HAR 和 iOS XCFramework 共用 Rust 代理与磁盘缓存。Android 通过 App 私有的绑定 Service 为各进程按需读取视频，最后一个播放器解绑时停止回源。构建、接入及验收见 [移动端接入](sdk/README.md)。
+Android AAR、HarmonyOS HAR 和 iOS XCFramework 共用 Rust 代理与磁盘缓存。Android 通过 App 私有的绑定 Service 为各进程按需读取视频，最后一个缓存客户端解绑时停止回源。构建、接入及验收见 [移动端接入](sdk/README.md)。

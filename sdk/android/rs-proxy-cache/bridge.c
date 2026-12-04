@@ -4,6 +4,9 @@
 
 extern char *rpc_start(const char *, uint64_t, const char *, const char *, const char *);
 extern char *rpc_playback_url(const char *);
+extern char *rpc_download_start(const char *, uint64_t);
+extern char *rpc_download_progress(const char *);
+extern char *rpc_download_cancel(const char *);
 extern void rpc_close(void);
 extern void rpc_free_string(char *);
 
@@ -64,4 +67,31 @@ JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativePlayba
 
 JNIEXPORT void JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_close(JNIEnv *env, jclass type) {
     rpc_close();
+}
+
+JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativeDownloadStart(
+        JNIEnv *env, jclass type, jbyteArray source, jlong bandwidth) {
+    jbyte *bytes = (*env)->GetByteArrayElements(env, source, NULL);
+    if (!bytes) return NULL;
+    char *result = rpc_download_start((const char *)bytes, (uint64_t)bandwidth);
+    (*env)->ReleaseByteArrayElements(env, source, bytes, JNI_ABORT);
+    return java_string(env, result);
+}
+
+static jstring download_task(JNIEnv *env, jbyteArray source, char *(*operation)(const char *)) {
+    jbyte *bytes = (*env)->GetByteArrayElements(env, source, NULL);
+    if (!bytes) return NULL;
+    char *result = operation((const char *)bytes);
+    (*env)->ReleaseByteArrayElements(env, source, bytes, JNI_ABORT);
+    return java_string(env, result);
+}
+
+JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativeDownloadProgress(
+        JNIEnv *env, jclass type, jbyteArray source) {
+    return download_task(env, source, rpc_download_progress);
+}
+
+JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativeDownloadCancel(
+        JNIEnv *env, jclass type, jbyteArray source) {
+    return download_task(env, source, rpc_download_cancel);
 }

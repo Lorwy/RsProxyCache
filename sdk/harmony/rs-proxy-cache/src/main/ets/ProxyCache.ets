@@ -56,4 +56,26 @@ export class ProxyCache {
   static close(): void {
     rpc.close();
   }
+
+  /** Starts or joins an offline cache task and returns its JSON status. */
+  static startDownload(source: string, bandwidth: number): string {
+    if (bandwidth < 0) {
+      throw new Error('Negative HLS bandwidth');
+    }
+    const status: string | null = rpc.downloadStart(source, bandwidth);
+    if (status === null) {
+      throw new Error('Proxy unavailable or source invalid or disallowed');
+    }
+    return status;
+  }
+
+  /** Returns the task's JSON status, or null if there is no task. */
+  static downloadProgress(source: string): string | null {
+    return rpc.downloadProgress(source);
+  }
+
+  /** Requests cancellation and returns the current JSON status, or null if there is no task. */
+  static cancelDownload(source: string): string | null {
+    return rpc.downloadCancel(source);
+  }
 }

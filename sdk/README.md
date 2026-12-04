@@ -4,7 +4,7 @@
 
 在后台线程进行代理启停。启动成功后才生成代理播放地址，并直接把返回值交给播放器。代理重启后用原始源地址重新生成地址。源地址和代理播放地址可能包含凭据，应避免写入日志。
 
-明确指定首尾的 Range 只回源所请求的区间或其中缺失的部分。开放区间和无 Range 的播放请求沿用单流读取，播放器断开时停止读取。播放器主动缓冲以及 HTTP/TCP 在途数据仍会产生流量。播放到末尾可以自然收齐整个文件。HLS 只读取播放器实际请求的列表、分片和密钥。 移动端仅提供按需缓存。播放器读取完整视频后，符合条件的缓存仍可发布为本地可播放文件。
+明确指定首尾的 Range 只回源所请求的区间或其中缺失的部分。开放区间和无 Range 的播放请求沿用单流读取，播放器断开时停止读取。播放器主动缓冲以及 HTTP/TCP 在途数据仍会产生流量。播放到末尾可以自然收齐整个文件。HLS 只读取播放器实际请求的列表、分片和密钥。 三端 SDK 默认按需播放，也可以由宿主显式发起离线下载。播放器读取完整视频后，符合条件的缓存仍可发布为本地可播放文件。
 
 ## Android
 
@@ -56,7 +56,7 @@ player.release()
 client.close()
 ```
 
-SDK 通过显式 Intent 和 `BIND_AUTO_CREATE` 绑定 App 私有的 `:rsproxycache` 进程。Service 在工作线程从本进程的 Application 读取配置。首次取址时启动 Rust 代理，后续签发地址时核对配置，配置变更会拒绝签发。各播放器只传源地址。账号或白名单变更时，释放所有旧连接，再用新配置绑定；固定请求头和账号状态需要能在 Service 进程内读取。签名地址经 Binder 返回，视频数据通过回环 HTTP 读取。播放器释放自己的绑定后，其余进程仍能播放。最后一个绑定释放或其进程退出时，Service 关闭代理并中断在途读取，已提交的区间留在磁盘。宿主需在重新连接回调中从原始源地址取址，旧 URL 随代理实例失效。完整代码见 [示例播放器](android/app/src/main/java/cn/gavinliu/rpcacceptance/SampleActivity.java)。
+SDK 通过显式 Intent 和 `BIND_AUTO_CREATE` 绑定 App 私有的 `:rsproxycache` 进程。Service 在工作线程从本进程的 Application 读取配置。首次取址时启动 Rust 代理，后续签发地址时核对配置，配置变更会拒绝签发。各播放器只传源地址。账号或白名单变更时，释放所有旧缓存客户端，再用新配置绑定；固定请求头和账号状态需要能在 Service 进程内读取。签名地址经 Binder 返回，视频数据通过回环 HTTP 读取。播放器释放自己的绑定后，其余进程仍能播放。最后一个客户端解绑或退出时，Service 关闭代理并中断在途读取，已提交的区间留在磁盘。宿主需在重新连接回调中从原始源地址取址，旧 URL 随代理实例失效。完整代码见 [示例播放器](android/app/src/main/java/cn/gavinliu/rpcacceptance/SampleActivity.java)。
 
 Media3 播放 HLS 需要加入与播放器版本一致的 `media3-exoplayer-hls`。如果源地址没有 `.m3u8` 后缀，使用 `MediaItem.Builder().setUri(address).setMimeType(MimeTypes.APPLICATION_M3U8)` 传给播放器。HLS 的子列表、分片和密钥如果来自其他域名，也需在启动时配置其源站白名单。
 
@@ -140,3 +140,18 @@ AVPlayer 可直接播放 HLS；源地址没有 `.m3u8` 后缀时由代理按源�
 `capacityBytes` 按当前作用域的命名空间计算，不是整个缓存根目录的总上限：每个作用域（含空作用域的根目录）各有独立配额和 LRU，多个作用域并存时磁盘总占用可达各配额之和。
 
 请求头的值按凭据处理，避免写入日志。代理管理的请求头不可覆盖：`Host`、`Range`、`Accept-Encoding`、条件请求头（`If-*`）以及 `Connection`、`Content-Length`、`Transfer-Encoding` 等逐跳头，配置它们时启动失败。
+
+
+## 主动离线下载
+
+宿主可在用户点击下载时调用下列接口，对每个视频传入完整源地址。播放接口只随播放器请求回源。下载任务会复用同一份缓存并尝试补齐剩余字节。HLS 的 `bandwidth` 可指定带宽，传 0 让代理选择。
+
+| 操作 | Android | HarmonyOS | iOS |
+| --- | --- | --- | --- |
+| 发起 | `client.startDownload(source, bandwidth)` | `ProxyCache.startDownload(source, bandwidth)` | `rpc_download_start(source, bandwidth)` |
+| 查进度 | `client.downloadProgress(source)` | `ProxyCache.downloadProgress(source)` | `rpc_download_progress(source)` |
+| 取消 | `client.cancelDownload(source)` | `ProxyCache.cancelDownload(source)` | `rpc_download_cancel(source)` |
+
+Android 下载方应持有自己的 `ProxyCacheClient` 绑定，在工作线程调用接口，任务完成或取消后释放。播放器退出后仍有下载方绑定时，显式任务可以继续。最后一个缓存客户端释放绑定时，服务关闭，在途任务随之终止。iOS 和 HarmonyOS 的显式任务随各自代理实例运行。
+
+批量下载时逐个提交视频。任务共用容量、并发数和队列上限，调用方根据返回的 JSON 状态查询或重试。iOS 调用方需用 `rpc_free_string` 释放返回字符串。状态字段见[独立服务离线下载](../README.md#独立服务离线下载)。

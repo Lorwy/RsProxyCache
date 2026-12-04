@@ -23,6 +23,7 @@ import java.util.Collections;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import org.json.JSONObject;
 import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
@@ -132,6 +133,45 @@ public class RangeServiceTest {
                 assertFalse(serving(address));
             } finally { http.disconnect(); }
         }
+    }
+
+    @Test public void offlineClientStartsWithoutPlayerAndSharesTaskState() throws Exception {
+        Assume.assumeNotNull(origin);
+        String slow = origin + "/slow.mp4";
+        String video = origin + "/playable.mp4";
+        try (ProxyCacheClient downloads = new ProxyCacheClient(app);
+             ProxyCacheClient observer = new ProxyCacheClient(app)) {
+            assertNull(observer.downloadProgress(slow));
+            assertEquals("running", new JSONObject(downloads.startDownload(slow, 0)).getString("state"));
+            assertEquals("running", new JSONObject(observer.downloadProgress(slow)).getString("state"));
+            assertNotNull(observer.cancelDownload(slow));
+            awaitState(downloads, slow, "cancelled");
+
+            downloads.startDownload(video, 0);
+            awaitState(observer, video, "completed");
+            HttpURLConnection http = connect(observer.playbackUrl(video), "GET");
+            http.setRequestProperty("Range", "bytes=0-31");
+            try (DataInputStream input = new DataInputStream(http.getInputStream())) {
+                assertEquals(206, http.getResponseCode());
+                input.readFully(new byte[32]);
+                assertEquals(-1, input.read());
+            } finally {
+                http.disconnect();
+            }
+        }
+    }
+
+    private static void awaitState(ProxyCacheClient client, String source, String expected) throws Exception {
+        long deadline = SystemClock.elapsedRealtime() + 30000;
+        JSONObject status;
+        do {
+            status = new JSONObject(client.downloadProgress(source));
+            String state = status.getString("state");
+            if (expected.equals(state)) return;
+            if (!"running".equals(state)) break;
+            Thread.sleep(50);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        fail("Expected " + expected + ", got " + status);
     }
 
     @Test public void activeServiceRejectsChangedConfiguration() throws Exception {

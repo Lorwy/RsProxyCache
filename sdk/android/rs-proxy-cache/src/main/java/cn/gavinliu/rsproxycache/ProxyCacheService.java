@@ -18,28 +18,48 @@ public final class ProxyCacheService extends Service {
         ProxyCacheConfig activeConfig;
 
         @Override public String playbackUrl(String source) {
-            Callable<String> sign = () -> {
+            return run(true, () -> requireSource(NativeProxy.nativePlaybackUrl(NativeProxy.utf8(source))));
+        }
+
+        @Override public String startDownload(String source, long bandwidth) {
+            if (bandwidth < 0) throw new IllegalArgumentException("Negative HLS bandwidth");
+            return run(true, () -> requireSource(NativeProxy.nativeDownloadStart(NativeProxy.utf8(source), bandwidth)));
+        }
+
+        @Override public String downloadProgress(String source) {
+            return run(false, () -> NativeProxy.nativeDownloadProgress(NativeProxy.utf8(source)));
+        }
+
+        @Override public String cancelDownload(String source) {
+            return run(false, () -> NativeProxy.nativeDownloadCancel(NativeProxy.utf8(source)));
+        }
+
+        private String requireSource(String result) {
+            if (result == null) throw new IllegalArgumentException("Proxy unavailable or source invalid or disallowed");
+            return result;
+        }
+
+        private String run(boolean start, Callable<String> operation) {
+            Callable<String> work = () -> {
                 if (detached) throw new IllegalStateException("Proxy connection closed");
                 if (!(getApplication() instanceof ProxyCacheConfig.Provider)) {
                     throw new IllegalStateException("Application must implement ProxyCacheConfig.Provider");
                 }
                 ProxyCacheConfig.Provider provider = (ProxyCacheConfig.Provider)getApplication();
                 ProxyCacheConfig config = provider.proxyCacheConfig();
-                if (activeConfig == null) {
+                if (activeConfig == null && start) {
                     String error = NativeProxy.nativeStart(NativeProxy.utf8(config.directory), config.capacity,
                             NativeProxy.utf8(config.hosts), NativeProxy.utf8(config.headers),
                             NativeProxy.utf8(config.scope));
                     if (error != null) throw new IllegalStateException(error);
                     activeConfig = config;
-                } else if (!activeConfig.matches(config)) {
-                    throw new IllegalStateException("Proxy configuration changed; release all players and rebind");
+                } else if (activeConfig != null && !activeConfig.matches(config)) {
+                    throw new IllegalStateException("Proxy configuration changed; release all cache clients and rebind");
                 }
-                String url = NativeProxy.nativePlaybackUrl(NativeProxy.utf8(source));
-                if (url == null) throw new IllegalArgumentException("Invalid or disallowed source");
-                return url;
+                return activeConfig == null ? null : operation.call();
             };
             try {
-                return WORKER.submit(sign).get();
+                return WORKER.submit(work).get();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException("Interrupted while opening proxy");

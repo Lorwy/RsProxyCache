@@ -9,7 +9,7 @@ import android.os.Looper;
 import android.os.RemoteException;
 import android.os.SystemClock;
 
-/** One binding per player. Close after releasing the player. */
+/** Holds one service binding for playback or explicit offline downloads. */
 public final class ProxyCacheClient implements AutoCloseable {
     public interface ReconnectListener {
         /** On the main thread. Resolve the original source again and resume at the saved position. */
@@ -80,8 +80,31 @@ public final class ProxyCacheClient implements AutoCloseable {
 
     /** Worker thread only. Waits for initial binding or reconnection, then signs the source. */
     public String playbackUrl(String source) {
+        return call(service -> service.playbackUrl(source));
+    }
+
+    /** Worker thread only. Starts or joins an explicit download and returns its JSON status. */
+    public String startDownload(String source, long bandwidth) {
+        return call(service -> service.startDownload(source, bandwidth));
+    }
+
+    /** Worker thread only. Returns JSON status, or null if there is no task. */
+    public String downloadProgress(String source) {
+        return call(service -> service.downloadProgress(source));
+    }
+
+    /** Worker thread only. Requests cancellation and returns JSON status, or null if no task exists. */
+    public String cancelDownload(String source) {
+        return call(service -> service.cancelDownload(source));
+    }
+
+    private interface ServiceCall {
+        String run(IProxyCache service) throws RemoteException;
+    }
+
+    private String call(ServiceCall operation) {
         if (Looper.myLooper() == Looper.getMainLooper())
-            throw new IllegalStateException("Call playbackUrl on a worker thread");
+            throw new IllegalStateException("Call the cache service on a worker thread");
         IProxyCache service;
         synchronized (this) {
             long deadline = SystemClock.elapsedRealtime() + 15000;
@@ -100,7 +123,7 @@ public final class ProxyCacheClient implements AutoCloseable {
             service = remote;
         }
         try {
-            return service.playbackUrl(source);
+            return operation.run(service);
         } catch (RemoteException e) {
             throw new IllegalStateException("Cache service disconnected", e);
         }

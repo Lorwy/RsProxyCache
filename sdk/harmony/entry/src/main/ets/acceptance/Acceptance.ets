@@ -6,14 +6,22 @@ import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { ProxyCache } from 'rs-proxy-cache';
 
+interface TaskStatus {
+  state: string;
+  processed_bytes: number;
+  error_code?: string;
+}
+
 /** Drives the acceptance sequence and reports markers through hilog. */
 export class Acceptance {
   private static started: boolean = false;
   private static source: string = '';
   private static extraHosts: string = '';
+  private static downloadCycle: boolean = false;
   private static hls: boolean = false;
-  private static fileCheck: boolean = false;
+  private static fileCheck: boolean = true;
   private static cacheRun: string = 'default';
+  private static cancelAfterBytes: number = 1200000;
   private static expectedBytes: number = 0;
   private static rawUrl: string = '';
   private static player: media.AVPlayer | null = null;
@@ -39,13 +47,19 @@ export class Acceptance {
     if (typeof hosts === 'string') {
       Acceptance.extraHosts = hosts;
     }
+    const cycle = params['downloadCycle'];
+    Acceptance.downloadCycle = cycle === 'true' || cycle === true;
     const hls = params['hls'];
     Acceptance.hls = hls === 'true' || hls === true;
     const fileCheck = params['fileCheck'];
-    Acceptance.fileCheck = fileCheck === 'true' || fileCheck === true;
+    Acceptance.fileCheck = !(fileCheck === 'false' || fileCheck === false);
     const run = params['cacheRun'];
     if (typeof run === 'string') {
       Acceptance.cacheRun = run;
+    }
+    const cancel = params['cancelAfterBytes'];
+    if (typeof cancel === 'number') {
+      Acceptance.cancelAfterBytes = cancel;
     }
     const expected = params['expectedBytes'];
     if (typeof expected === 'number' && expected > 0) {
@@ -92,6 +106,9 @@ export class Acceptance {
       Acceptance.log('PLAYBACK_URL ' + address);
       Acceptance.log('PLAYBACK_URL ' + address);
       await Acceptance.playAndSeek(address, surfaceId);
+      if (Acceptance.downloadCycle) {
+        await Acceptance.runDownloadCycle(Acceptance.source, Acceptance.cancelAfterBytes);
+      }
       if (Acceptance.fileCheck) {
         Acceptance.checkPublished(dir, Acceptance.source, Acceptance.hls);
       }
@@ -179,6 +196,47 @@ export class Acceptance {
     await Acceptance.awaitWithTimeout(seekDone, failed, 30000, 'seek');
     Acceptance.log(`SEEK PASS target=${seekTarget}ms from=${before}ms duration=${duration}ms`);
     Acceptance.player = player;
+  }
+
+  private static async pollUntil(source: string, done: (s: TaskStatus) => boolean,
+                                 ms: number): Promise<TaskStatus> {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      const json = ProxyCache.downloadProgress(source);
+      if (json === null) {
+        throw new Error('download task disappeared');
+      }
+      const status = JSON.parse(json) as TaskStatus;
+      if (done(status)) {
+        return status;
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error('download polling timed out');
+  }
+
+  private static async runDownloadCycle(source: string, cancelAfter: number): Promise<void> {
+    Acceptance.log('DOWNLOAD_STARTED ' + ProxyCache.startDownload(source, 0));
+    let status = await Acceptance.pollUntil(source,
+      (s) => s.processed_bytes >= cancelAfter || s.state !== 'running', 120000);
+    if (status.state !== 'running') {
+      throw new Error('download left running before the cancel threshold (state='
+        + status.state + '); cannot prove cancellation');
+    }
+    ProxyCache.cancelDownload(source);
+    status = await Acceptance.pollUntil(source, (s) => s.state !== 'running', 30000);
+    if (status.state !== 'cancelled') {
+      throw new Error('cancel did not land in cancelled state: ' + status.state);
+    }
+    Acceptance.log(`DOWNLOAD_CANCELLED bytes=${status.processed_bytes}`);
+    ProxyCache.startDownload(source, 0);
+    status = await Acceptance.pollUntil(source,
+      (s) => s.state === 'completed' || s.state === 'failed'
+        || s.state === 'insufficient_capacity' || s.state === 'unsupported', 180000);
+    if (status.state !== 'completed') {
+      throw new Error('download ended ' + status.state + ' ' + (status.error_code ?? ''));
+    }
+    Acceptance.log('DOWNLOAD_COMPLETED bytes=' + status.processed_bytes);
   }
 
   private static findFile(dir: string, want: string): string | null {
