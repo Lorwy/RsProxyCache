@@ -358,7 +358,7 @@ impl Origin {
                 event.event(
                     "origin_response",
                     serde_json::json!({
-                        "url": events::event_url(&source),
+                        "url": events::event_origin(&source),
                         "httpStatus": status, "hop": hop, "headersElapsedMs": elapsed_ms,
                     }),
                 )
@@ -394,13 +394,14 @@ impl Origin {
             let validation = target.as_deref().ok().map(|next| self.validate(next));
             events::record(|event| {
                 let next = target.as_deref().ok();
+                let to_url = next.and_then(events::event_origin);
                 event.event(
                     "redirect",
                     serde_json::json!({
                         "httpStatus": status, "hop": hop + 1,
-                        "fromUrl": events::event_url(&source),
-                        "toUrl": next.and_then(events::event_url),
-                        "targetHost": next.and_then(|url| url.parse::<Uri>().ok())
+                        "fromUrl": events::event_origin(&source),
+                        "toUrl": to_url,
+                        "targetHost": to_url.as_deref().and_then(|url| url.parse::<Uri>().ok())
                             .and_then(|uri| uri.host().map(str::to_owned)),
                         "allowed": matches!(validation, Some(Ok(_))),
                     }),

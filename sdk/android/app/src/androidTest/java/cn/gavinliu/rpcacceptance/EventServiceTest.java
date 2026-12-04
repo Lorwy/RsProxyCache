@@ -95,8 +95,10 @@ public class EventServiceTest {
             readRange(client.playbackUrl(source));
             JSONObject started = await("request_started", 10000);
             assertNotNull("Expected request_started, saw " + describe(received), started);
-            assertEquals(source, started.getString("sourceUrl"));
-            assertEquals(source, started.getString("url"));
+            assertEquals(started.getString("sourceUrl"), started.getString("url"));
+            assertEquals(new JSONObject(client.cacheStatus(source)).getString("sourceId"),
+                    started.getString("sourceId"));
+            assertEquals(started.getString("sourceId"), started.getString("resourceId"));
             JSONObject payload = started.getJSONObject("payload");
             assertEquals("GET", payload.getString("method"));
             assertEquals("media", payload.getString("category"));
@@ -316,7 +318,8 @@ public class EventServiceTest {
             readRange(client.playbackUrl(source));
             JSONObject started = await("request_started", 15000);
             assertNotNull("Expected events after the cache process restarted, saw " + describe(received), started);
-            assertEquals(source, started.getString("sourceUrl"));
+            assertEquals(new JSONObject(client.cacheStatus(source)).getString("sourceId"),
+                    started.getString("sourceId"));
         }
     }
 }

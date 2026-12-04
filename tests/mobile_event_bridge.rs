@@ -73,7 +73,7 @@ fn native_listener_lives_across_close_and_clear_drains_only_the_inflight_callbac
         assert!(invalid["sourceUrl"].is_null());
         assert!(invalid["payload"]["httpStatus"].is_null());
         release.send(()).unwrap();
-        let source = c"https://example.com/movie.mp4";
+        let source = c"https://example.com/private-path/movie.mp4?token=private-query";
         let error = rpc_start(
             path.as_ptr(),
             1024,
@@ -84,7 +84,10 @@ fn native_listener_lives_across_close_and_clear_drains_only_the_inflight_callbac
         assert!(error.is_null());
         let cache_status = rpc_cache_status(source.as_ptr());
         assert!(!cache_status.is_null());
-        assert_eq!(CStr::from_ptr(cache_status), c"{\"complete\":false}");
+        let status: serde_json::Value =
+            serde_json::from_str(CStr::from_ptr(cache_status).to_str().unwrap()).unwrap();
+        assert_eq!(status["complete"], false);
+        assert_eq!(status["sourceId"].as_str().map(str::len), Some(64));
         rpc_free_string(cache_status);
         assert!(rpc_cache_status(c"https://disallowed.invalid/movie.mp4".as_ptr()).is_null());
         let url = rpc_playback_url(source.as_ptr());
@@ -97,6 +100,11 @@ fn native_listener_lives_across_close_and_clear_drains_only_the_inflight_callbac
         let json: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(json["type"], "error");
         assert_eq!(json["payload"]["code"], "proxy_unavailable");
+        assert_eq!(json["sourceUrl"], "https://example.com");
+        assert_eq!(json["url"], "https://example.com");
+        assert_eq!(json["sourceId"], status["sourceId"]);
+        assert_eq!(json["resourceId"], status["sourceId"]);
+        assert!(!json.to_string().contains("private-"));
         assert!(rpc_playback_url(source.as_ptr()).is_null());
         rpc_clear_event_callback(
             Some(cleared),

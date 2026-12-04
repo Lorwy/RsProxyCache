@@ -218,7 +218,7 @@ impl Playback {
                 .filter(|source| !source.starts_with("offline/"))
                 .and_then(|source| {
                     let (resource, entry, source) = hls::playback_route(source);
-                    let url = events::event_url(source);
+                    let event_resource = events::event_resource(source);
                     let category = resource.map(Resource::name).unwrap_or_else(|| {
                         if source.split('?').next().is_some_and(hls::playlist_path) {
                             "playlist"
@@ -233,15 +233,17 @@ impl Playback {
                         .and_then(Requested::parse)
                         .map(|range| range.upstream());
                     let entry = match entry {
-                        Some(id) => self.hls_entries.lock().unwrap().lookup(id),
-                        None if resource.is_none() => url.clone(),
+                        Some(id) => self.hls_entries.lock().unwrap().lookup(id).map(|origin| {
+                            events::EventResource { origin, id: Arc::from(id) }
+                        }),
+                        None if resource.is_none() => event_resource.clone(),
                         None => None,
                     };
                     RequestEvents::new(
                         &self.events,
                         request_id,
                         entry,
-                        url,
+                        event_resource,
                         serde_json::json!({
                             "method": method.as_str(), "category": category, "range": range,
                         }),
@@ -592,8 +594,8 @@ impl Playback {
         head: bool,
     ) -> Result<Response<Body>> {
         let entry = match entry {
-            PlaylistEntry::Root(source) => events::event_url(source).map(|root| {
-                self.hls_entries.lock().unwrap().remember(root, cache::key(source))
+            PlaylistEntry::Root(source) => events::event_resource(source).map(|root| {
+                self.hls_entries.lock().unwrap().remember(root.origin, root.id.to_string())
             }),
             PlaylistEntry::Child(entry) => entry.map(str::to_owned),
         };

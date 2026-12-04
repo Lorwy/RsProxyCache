@@ -167,7 +167,8 @@ public final class ProxyCacheService extends Service {
             if (pendingDeliveryId != 0) return;
             boolean reportGap = skippedEvents != 0 || skippedRequests != 0;
             String event = reportGap
-                    ? "{\"version\":1,\"type\":\"event_gap\",\"sourceUrl\":null,\"url\":null,"
+                    ? "{\"version\":1,\"type\":\"event_gap\",\"sourceUrl\":null,\"sourceId\":null,"
+                            + "\"url\":null,\"resourceId\":null,"
                             + "\"requestId\":null,\"timestampMonotonicMs\":" + gapTimestamp
                             + ",\"payload\":{\"skippedEvents\":" + skippedEvents
                             + ",\"skippedRequests\":" + skippedRequests + "}}"

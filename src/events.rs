@@ -12,12 +12,15 @@ use crate::event_queue::{Hub, RequestSlot};
 use bytes::Bytes;
 use http::{Response, header};
 use hyper::body::{Body, Frame, SizeHint};
+use ring::{hmac, rand::SystemRandom};
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::playback;
 
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+static RESOURCE_KEY: LazyLock<Option<hmac::Key>> =
+    LazyLock::new(|| hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new()).ok());
 
 /// A versioned event. Durations are milliseconds; byte rates are bytes/second.
 #[derive(Clone, Debug, Serialize)]
@@ -27,7 +30,9 @@ pub struct Event {
     #[serde(rename = "type")]
     pub kind: &'static str,
     pub source_url: Option<Arc<str>>,
+    pub source_id: Option<Arc<str>>,
     pub url: Option<Arc<str>>,
+    pub resource_id: Option<Arc<str>>,
     pub request_id: Option<String>,
     pub timestamp_monotonic_ms: u64,
     pub payload: Value,
@@ -46,7 +51,9 @@ pub(crate) fn event_gap(skipped_events: u64, skipped_requests: u64) -> Event {
         version: 1,
         kind: "event_gap",
         source_url: None,
+        source_id: None,
         url: None,
+        resource_id: None,
         request_id: None,
         timestamp_monotonic_ms: millis(EPOCH.elapsed()),
         payload: json!({"skippedEvents": skipped_events, "skippedRequests": skipped_requests}),
@@ -57,12 +64,14 @@ pub(crate) fn playback_url_failed(source: Option<&str>, failure: Failure, elapse
     if !MOBILE.has_receivers() {
         return;
     }
-    let source = source.and_then(event_url);
+    let source = source.and_then(event_resource);
     MOBILE.error(Event {
         version: 1,
         kind: "error",
-        source_url: source.clone(),
-        url: source,
+        source_url: source.as_ref().map(|source| source.origin.clone()),
+        source_id: source.as_ref().map(|source| source.id.clone()),
+        url: source.as_ref().map(|source| source.origin.clone()),
+        resource_id: source.map(|source| source.id),
         request_id: None,
         timestamp_monotonic_ms: millis(EPOCH.elapsed()),
         payload: json!({
@@ -108,8 +117,8 @@ pub(crate) struct Failure {
 
 pub(crate) struct RequestEvents {
     id: u64,
-    source: Option<Arc<str>>,
-    url: Option<Arc<str>>,
+    source: Option<EventResource>,
+    resource: Option<EventResource>,
     started: Instant,
     state: Mutex<State>,
 }
@@ -118,14 +127,14 @@ impl RequestEvents {
     pub(crate) fn new(
         hub: &Hub,
         id: u64,
-        source: Option<Arc<str>>,
-        url: Option<Arc<str>>,
+        source: Option<EventResource>,
+        resource: Option<EventResource>,
         payload: Value,
     ) -> Option<Arc<Self>> {
         let mut request = Self {
             id,
             source,
-            url,
+            resource,
             started: Instant::now(),
             state: Mutex::new(State::default()),
         };
@@ -158,8 +167,10 @@ impl RequestEvents {
         Event {
             version: 1,
             kind,
-            source_url: self.source.clone(),
-            url: self.url.clone(),
+            source_url: self.source.as_ref().map(|source| source.origin.clone()),
+            source_id: self.source.as_ref().map(|source| source.id.clone()),
+            url: self.resource.as_ref().map(|resource| resource.origin.clone()),
+            resource_id: self.resource.as_ref().map(|resource| resource.id.clone()),
             request_id: Some(self.id.to_string()),
             timestamp_monotonic_ms: millis(EPOCH.elapsed()),
             payload,
@@ -419,12 +430,33 @@ impl Drop for ObservedBody {
     }
 }
 
-/// The source can carry a signed query, but never emit URI userinfo.
-pub(crate) fn event_url(source: &str) -> Option<Arc<str>> {
+/// Only the origin is exposed. Credentials can also appear in the path and query.
+pub(crate) fn event_origin(source: &str) -> Option<Arc<str>> {
     let parsed = url::Url::parse(source).ok()?;
     (matches!(parsed.scheme(), "http" | "https")
         && parsed.username().is_empty()
         && parsed.password().is_none()
         && !source.contains(['#', '\\']))
-    .then(|| Arc::from(source))
+    .then(|| Arc::from(parsed.origin().ascii_serialization()))
+}
+
+#[derive(Clone)]
+pub(crate) struct EventResource {
+    pub(crate) origin: Arc<str>,
+    pub(crate) id: Arc<str>,
+}
+
+pub(crate) fn event_resource(source: &str) -> Option<EventResource> {
+    use std::fmt::Write;
+
+    let origin = event_origin(source)?;
+    let tag = hmac::sign(RESOURCE_KEY.as_ref()?, source.as_bytes());
+    let mut id = String::with_capacity(tag.as_ref().len() * 2);
+    for byte in tag.as_ref() {
+        write!(&mut id, "{byte:02x}").unwrap();
+    }
+    Some(EventResource {
+        origin,
+        id: id.into(),
+    })
 }

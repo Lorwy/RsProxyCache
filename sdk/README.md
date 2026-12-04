@@ -12,7 +12,10 @@
 
 在获取代理播放地址前注册监听器。事件采用同一份 JSON，包含代理请求、
 回源、重定向、错误、请求终态，以及回源和本地缓存读取的字节统计。
-通过 `requestId` 关联请求。iOS 和 HarmonyOS 的监听器属于进程，注册可早于 `start` 并跨 `close` 保留。
+通过 `requestId` 关联一次请求。`sourceId` 标识播放入口，`resourceId` 标识实际请求的资源。
+同一原始地址在同一缓存进程内使用相同的资源标识，进程重启后会重新生成。
+`sourceUrl`、`url` 和重定向地址只包含源站的协议、主机和端口，省略路径、查询参数、片段和用户信息。
+iOS 和 HarmonyOS 的监听器属于进程，注册可早于 `start` 并跨 `close` 保留。
 Android 的监听器属于一个 `ProxyCacheClient` 绑定，由缓存进程采集后经 Binder 转发。
 
 | 平台 | 注册 | 注销 | 派发线程 |
@@ -45,8 +48,8 @@ Android 在回调返回并确认后发送下一条。HarmonyOS 每轮最多派�
 
 收到 `event_gap` 后，可在后台用当前关注的源地址补查已发布缓存。Android 调用
 `client.cacheStatus(source)`，HarmonyOS 调用 `ProxyCache.cacheStatus(source)`，
-iOS 调用 `rpc_cache_status(source)` 并用 `rpc_free_string` 释放结果。三端返回 JSON
-`{"complete": true}` 或 `{"complete": false}`，查询不可用、源地址无效或不在白名单时返回空值。
+iOS 调用 `rpc_cache_status(source)` 并用 `rpc_free_string` 释放结果。三端返回 JSON，
+`complete` 表示缓存是否完成，`sourceId` 可用于关联事件。查询不可用、源地址无效或不在白名单时返回空值。
 HLS 的完成状态取决于本地已发布播放列表及它引用的资源。`request_finished` 的范围是一次代理请求。
 
 | 事件 `type` | `payload` 主要字段 |
@@ -74,7 +77,7 @@ Android 调用 `client.setMetricsIntervalMs(500)`，HarmonyOS 调用 `ProxyCache
 iOS 调用 `rpc_set_metrics_interval_ms(500)`，可将新请求改为每 500 ms 汇总。传 1000 恢复默认值。
 iOS 和 HarmonyOS 的配置跨 `close` 保留，Android 的配置属于缓存进程并在重新连接后由客户端重新应用。
 正在处理的请求沿用开始时的周期。iOS 注册或配置返回的错误字符串
-由调用方通过 `rpc_free_string` 释放。事件 URL 可能携带签名参数，上传或记录前请按宿主规则处理。
+由调用方通过 `rpc_free_string` 释放。
 
 ## Android
 

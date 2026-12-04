@@ -13,6 +13,7 @@ final class ProxyController: ObservableObject {
     private let queue = DispatchQueue(label: "cn.gavinliu.rsproxycache.example")
     private var started = false // Access only on queue.
     private var activeSource: String? // Access only on queue.
+    private var activeSourceId: String? // Access only on queue.
     private var activeGeneration = 0 // Access only on queue.
     private var eventContext: UnsafeMutableRawPointer? // Access only on queue until deinit.
     private var cacheRefreshPending = false // Access only on queue.
@@ -59,7 +60,8 @@ final class ProxyController: ObservableObject {
             guard let self,
                   let event = try? JSONDecoder().decode(EventHeader.self, from: Data(json.utf8)),
                   event.type == "event_gap" ||
-                    (event.type == "request_finished" && event.sourceUrl == activeSource) else { return }
+                    (event.type == "request_finished" &&
+                        (activeSourceId == nil || event.sourceId == activeSourceId)) else { return }
             if event.type == "event_gap" { gapNeedsRefresh = true }
             guard !cacheRefreshPending else { return }
             cacheRefreshPending = true
@@ -74,9 +76,12 @@ final class ProxyController: ObservableObject {
 
     private struct EventHeader: Decodable {
         let type: String
-        let sourceUrl: String?
+        let sourceId: String?
     }
-    private struct PublishedCache: Decodable { let complete: Bool }
+    private struct PublishedCache: Decodable {
+        let complete: Bool
+        let sourceId: String?
+    }
     private struct DownloadTask: Decodable { let state: String }
 
     private func startGapRetryIfNeeded() {
@@ -127,6 +132,7 @@ final class ProxyController: ObservableObject {
         let snapshot = status.flatMap {
             try? JSONDecoder().decode(PublishedCache.self, from: Data($0.utf8))
         }
+        if let sourceId = snapshot?.sourceId { activeSourceId = sourceId }
         if snapshot?.complete == true { gapNeedsRefresh = false }
         DispatchQueue.main.async { [weak self] in
             guard let self, current == generation else { return }
@@ -166,6 +172,7 @@ final class ProxyController: ObservableObject {
         cacheStatus = "Published cache status unavailable."
         queue.async { [self] in
             if started { rpc_close(); started = false; activeSource = nil }
+            activeSourceId = nil
             playbackInProgress = false
             downloadInProgress = false
             gapRetryGeneration = nil
@@ -283,6 +290,7 @@ final class ProxyController: ObservableObject {
         cacheStatus = "Published cache status unavailable."
         queue.async { [self] in
             if started { rpc_close(); started = false; activeSource = nil }
+            activeSourceId = nil
             playbackInProgress = false
             downloadInProgress = false
             gapRetryGeneration = nil

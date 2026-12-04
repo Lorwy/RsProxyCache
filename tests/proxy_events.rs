@@ -57,7 +57,9 @@ async fn cold_hot_and_mixed_ranges_report_actual_bytes() {
                 .unwrap()
                 .unwrap();
             let event = serde_json::to_value(event).unwrap();
-            assert_eq!(event["sourceUrl"], source);
+            assert_eq!(event["sourceUrl"], url::Url::parse(&source).unwrap().origin().ascii_serialization());
+            assert_eq!(event["sourceId"], event["resourceId"]);
+            assert_eq!(event["sourceId"].as_str().map(str::len), Some(64));
             let done = event["type"] == "request_finished";
             sequence.push(event);
             if done {
@@ -164,6 +166,53 @@ async fn read_response(socket: &mut tokio::net::TcpStream) -> String {
 }
 
 #[tokio::test]
+async fn playback_events_omit_credentials_in_source_and_redirect_urls() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", upstream.local_addr().unwrap());
+    let source = format!("{base}/source-path-secret/video.mp4?token=source-query-secret");
+    let target = format!("{base}/cdn-path-secret/video.mp4?signature=cdn-query-secret");
+    let origin = tokio::spawn(async move {
+        let (mut socket, _) = upstream.accept().await.unwrap();
+        read_headers(&mut socket).await;
+        let head = format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        socket.write_all(head.as_bytes()).await.unwrap();
+        let (mut socket, _) = upstream.accept().await.unwrap();
+        read_headers(&mut socket).await;
+        socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+    });
+    let (_dir, address, mut events, server) = start_proxy().await;
+    let mut socket = request(address, &source).await;
+    let _ = read_response(&mut socket).await;
+    let mut origin_responses = 0;
+    let mut redirects = 0;
+    let mut errors = 0;
+    loop {
+        let event = timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap();
+        let serialized = serde_json::to_string(&event).unwrap();
+        for secret in ["source-path-secret", "source-query-secret", "cdn-path-secret", "cdn-query-secret"] {
+            assert!(!serialized.contains(secret), "{serialized}");
+        }
+        match event.kind {
+            "origin_response" => {
+                origin_responses += 1;
+                assert_eq!(event.payload["url"], base);
+            }
+            "redirect" => {
+                redirects += 1;
+                assert_eq!(event.payload["fromUrl"], base);
+                assert_eq!(event.payload["toUrl"], base);
+            }
+            "error" => errors += 1,
+            "request_finished" => break,
+            _ => {}
+        }
+    }
+    assert_eq!((origin_responses, redirects, errors), (2, 1, 1));
+    origin.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn denied_redirect_reports_error_before_request_finished() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let source = format!("http://{}/video.mp4", upstream.local_addr().unwrap());
@@ -212,6 +261,7 @@ async fn untagged_hls_child_does_not_create_a_playback_entry() {
     let response = read_response(&mut socket).await;
     let started = next_event(&mut events, "request_started").await;
     assert_eq!(started.source_url, None);
+    assert_eq!(started.source_id, None);
     let segment = response.lines().find(|line| line.starts_with("/rpc/v1/hls/media/")).unwrap();
     assert!(segment.starts_with("/rpc/v1/hls/media/http://"), "{segment}");
     origin.await.unwrap();
@@ -402,6 +452,7 @@ async fn shared_hls_segment_keeps_each_entry_and_reuses_the_same_cache() {
     });
     let (_dir, address, mut events, server) = start_proxy().await;
     let mut paths = Vec::new();
+    let mut source_ids = Vec::new();
     for name in ["a.m3u8", "b.m3u8"] {
         let mut socket = request(address, &format!("{base}/{name}")).await;
         let response = read_response(&mut socket).await;
@@ -410,20 +461,20 @@ async fn shared_hls_segment_keeps_each_entry_and_reuses_the_same_cache() {
             .find(|line| line.starts_with("/rpc/v1/"))
             .unwrap();
         paths.push(child.strip_prefix("/rpc/v1/").unwrap().to_owned());
+        let started = next_event(&mut events, "request_started").await;
+        source_ids.push(started.source_id.unwrap());
         let _ = next_event(&mut events, "request_finished").await;
     }
-    for (index, name) in ["a.m3u8", "b.m3u8"].into_iter().enumerate() {
+    assert_ne!(source_ids[0], source_ids[1]);
+    let mut segment_ids = Vec::new();
+    for index in 0..paths.len() {
         let mut socket = request(address, &paths[index]).await;
         assert!(read_response(&mut socket).await.ends_with("abc"));
         let started = next_event(&mut events, "request_started").await;
-        assert_eq!(
-            started.source_url.as_deref(),
-            Some(format!("{base}/{name}").as_str())
-        );
-        assert_eq!(
-            started.url.as_deref(),
-            Some(format!("{base}/shared.ts").as_str())
-        );
+        assert_eq!(started.source_url.as_deref(), Some(base.as_str()));
+        assert_eq!(started.url.as_deref(), Some(base.as_str()));
+        assert_eq!(started.source_id.as_ref(), Some(&source_ids[index]));
+        segment_ids.push(started.resource_id.unwrap());
         let finished = next_event(&mut events, "request_finished").await;
         assert_eq!(
             finished.payload["originBytes"],
@@ -434,6 +485,7 @@ async fn shared_hls_segment_keeps_each_entry_and_reuses_the_same_cache() {
             if index == 0 { 0 } else { 3 }
         );
     }
+    assert_eq!(segment_ids[0], segment_ids[1]);
     origin.await.unwrap();
     server.abort();
 }

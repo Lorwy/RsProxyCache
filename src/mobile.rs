@@ -218,10 +218,12 @@ mod ffi {
                 return None;
             }
             instance.playback.origin.validate(source).ok()?;
-            instance.playback.cache.is_published(source)
+            let complete = instance.playback.cache.is_published(source)?;
+            let source_id = events::event_resource(source).map(|resource| resource.id);
+            Some(serde_json::json!({"complete": complete, "sourceId": source_id}))
         })();
         status
-            .map(|complete| output(serde_json::json!({"complete": complete}).to_string()))
+            .map(|status| output(status.to_string()))
             .unwrap_or(ptr::null_mut())
     }
 
@@ -327,7 +329,8 @@ mod tests {
         assert!(playback_url(Ok(source)).is_none());
         let event = events.try_recv().unwrap();
         assert_eq!(event.kind, "error");
-        assert_eq!(event.source_url.as_deref(), Some(source));
+        assert_eq!(event.source_url.as_deref(), Some("https://example.com"));
+        assert_eq!(event.source_id.as_deref().map(str::len), Some(64));
         assert_eq!(event.request_id, None);
         assert_eq!(event.payload["operation"], "playback_url");
         assert_eq!(event.payload["code"], "proxy_unavailable");
