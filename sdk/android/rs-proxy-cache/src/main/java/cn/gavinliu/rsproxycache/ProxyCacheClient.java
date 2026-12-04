@@ -8,6 +8,8 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.RemoteException;
 import android.os.SystemClock;
+import android.util.Log;
+import java.util.Objects;
 
 /** Holds one service binding for playback or explicit offline downloads. */
 public final class ProxyCacheClient implements AutoCloseable {
@@ -16,22 +18,47 @@ public final class ProxyCacheClient implements AutoCloseable {
         void onServiceReconnected();
     }
 
+    /** Receives versioned JSON events on a Binder thread of the client process. */
+    public interface EventListener {
+        void onEvent(String eventJson);
+    }
+
+    private static final class EventBridge extends IProxyCacheEvents.Stub {
+        private final EventListener listener;
+
+        EventBridge(EventListener listener) {
+            this.listener = listener;
+        }
+
+        @Override public void onEvent(String eventJson) {
+            try {
+                listener.onEvent(eventJson);
+            } catch (RuntimeException error) {
+                Log.w("RsProxyCache", "Event listener threw an exception", error);
+            }
+        }
+    }
+
     private final Context context;
     private final ReconnectListener listener;
     private IProxyCache remote;
     private boolean bound, closed, connectedBefore;
     private String failure;
+    private EventBridge eventBridge;
+    private Integer metricsIntervalMs;
 
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
             boolean reconnected;
+            IProxyCache service = IProxyCache.Stub.asInterface(binder);
             synchronized (ProxyCacheClient.this) {
                 if (closed) return;
-                remote = IProxyCache.Stub.asInterface(binder);
+                remote = service;
                 reconnected = connectedBefore;
                 connectedBefore = true;
                 ProxyCacheClient.this.notifyAll();
             }
+            if (reconnected) restoreEventSettings(service);
             if (reconnected && listener != null) listener.onServiceReconnected();
         }
 
@@ -98,6 +125,59 @@ public final class ProxyCacheClient implements AutoCloseable {
         return call(service -> service.cancelDownload(source));
     }
 
+    /** Worker thread only. Sets the reporting interval for new requests. Accepts 500 or 1000 ms. */
+    public void setMetricsIntervalMs(int intervalMs) {
+        call(service -> {
+            String error = service.setMetricsIntervalMs(intervalMs);
+            if (error != null) throw new IllegalArgumentException(error);
+            return null;
+        });
+        synchronized (this) {
+            metricsIntervalMs = intervalMs;
+        }
+    }
+
+    /** Worker thread only. One listener per client; the subscription survives reconnection. */
+    public void setEventListener(EventListener listener) {
+        Objects.requireNonNull(listener, "listener");
+        EventBridge bridge = new EventBridge(listener);
+        call(service -> {
+            String error = service.setEventListener(bridge);
+            if (error != null) throw new IllegalStateException(error);
+            return null;
+        });
+        synchronized (this) {
+            eventBridge = bridge;
+        }
+    }
+
+    /** Worker thread only. Detaches the listener and discards events still queued in the cache process. */
+    public void clearEventListener() {
+        EventBridge bridge;
+        synchronized (this) {
+            bridge = eventBridge;
+            eventBridge = null;
+        }
+        if (bridge == null) return;
+        call(service -> service.clearEventListener(bridge));
+    }
+
+    /** A new cache process has no subscription and its interval is back to the default. */
+    private void restoreEventSettings(IProxyCache service) {
+        EventBridge bridge;
+        Integer interval;
+        synchronized (this) {
+            bridge = eventBridge;
+            interval = metricsIntervalMs;
+        }
+        try {
+            if (interval != null) service.setMetricsIntervalMs(interval);
+            if (bridge != null) service.setEventListener(bridge);
+        } catch (RemoteException disconnected) {
+            Log.w("RsProxyCache", "Could not restore the event subscription", disconnected);
+        }
+    }
+
     private interface ServiceCall {
         String run(IProxyCache service) throws RemoteException;
     }
@@ -133,6 +213,8 @@ public final class ProxyCacheClient implements AutoCloseable {
         if (closed) return;
         closed = true;
         remote = null;
+        eventBridge = null;
+        metricsIntervalMs = null;
         notifyAll();
         if (bound) context.unbindService(connection);
     }

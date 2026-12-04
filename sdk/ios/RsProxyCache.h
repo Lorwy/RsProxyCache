@@ -22,6 +22,24 @@ char * _Nullable rpc_playback_url(const char * _Nonnull source);
 char * _Nullable rpc_download_start(const char * _Nonnull source, uint64_t bandwidth);
 char * _Nullable rpc_download_progress(const char * _Nonnull source);
 char * _Nullable rpc_download_cancel(const char * _Nonnull source);
+typedef void (*rpc_event_callback)(const char * _Nonnull event_json,
+                                   void * _Nullable context);
+typedef void (*rpc_event_cleared_callback)(void * _Nullable context);
+
+/* NULL means success. Free errors with rpc_free_string. The single listener
+ * persists across rpc_close. Callbacks are serial on an SDK thread; copy
+ * event_json before returning if you need it later. */
+char * _Nullable rpc_set_event_callback(rpc_event_callback _Nonnull callback,
+                                       void * _Nullable context);
+
+/* Drops pending events and notifies after any in-flight callback returns.
+ * Completion can run inline when there is no listener. The caller can release
+ * the old context at completion. Never synchronously wait in an event callback. */
+void rpc_clear_event_callback(rpc_event_cleared_callback _Nullable on_cleared,
+                              void * _Nullable completion_context);
+/* Select 500 or 1000 ms for new requests. NULL means success.
+ * The default is 1000 ms. Free errors with rpc_free_string. */
+char * _Nullable rpc_set_metrics_interval_ms(uint32_t interval_ms);
 void rpc_close(void);
 void rpc_free_string(char * _Nullable value);
 

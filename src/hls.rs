@@ -1,8 +1,20 @@
+use std::{collections::VecDeque, sync::Arc};
+
 use anyhow::{Context, Result, ensure};
 use http::{HeaderMap, header};
 use url::Url;
 
 pub(crate) const MAX_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REWRITTEN_BYTES: usize = MAX_PLAYLIST_BYTES * 2;
+
+fn append_rewritten(output: &mut String, text: &str) -> Result<()> {
+    ensure!(
+        text.len() <= MAX_REWRITTEN_BYTES - output.len(),
+        "rewritten HLS playlist too large"
+    );
+    output.push_str(text);
+    Ok(())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Resource {
@@ -32,6 +44,62 @@ impl Resource {
         }
         (None, path)
     }
+}
+
+const ENTRY_COUNT_LIMIT: usize = 256;
+const ENTRY_BYTES_LIMIT: usize = 1024 * 1024;
+const ENTRY_ID_LENGTH: usize = 64;
+
+/// Recent playback entries are optional telemetry context. Losing one does
+/// not affect routing, cache reuse, or playback of the child resource.
+#[derive(Default)]
+pub(crate) struct Entries {
+    recent: VecDeque<(String, Arc<str>)>,
+    bytes: usize,
+}
+
+impl Entries {
+    pub(crate) fn remember(&mut self, source: Arc<str>, id: String) -> String {
+        if source.len() > ENTRY_BYTES_LIMIT || self.lookup(&id).is_some() {
+            return id;
+        }
+        while self.recent.len() >= ENTRY_COUNT_LIMIT
+            || self.bytes + source.len() > ENTRY_BYTES_LIMIT
+        {
+            if let Some((_, oldest)) = self.recent.pop_front() {
+                self.bytes -= oldest.len();
+            }
+        }
+        self.bytes += source.len();
+        self.recent.push_back((id.clone(), source));
+        id
+    }
+
+    pub(crate) fn lookup(&mut self, id: &str) -> Option<Arc<str>> {
+        let index = self
+            .recent
+            .iter()
+            .position(|(existing, _)| existing == id)?;
+        let entry = self.recent.remove(index)?;
+        let source = entry.1.clone();
+        self.recent.push_back(entry);
+        Some(source)
+    }
+}
+
+/// The optional entry segment belongs to the playback route, not the cache key.
+pub(crate) fn playback_route(path: &str) -> (Option<Resource>, Option<&str>, &str) {
+    let (resource, source) = Resource::from_path(path);
+    if resource.is_some()
+        && let Some((id, child)) = source
+            .strip_prefix("entry-id/")
+            .and_then(|tail| tail.split_once('/'))
+        && id.len() == ENTRY_ID_LENGTH
+        && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return (resource, Some(id), child);
+    }
+    (resource, None, source)
 }
 
 pub(crate) fn playlist_path(path: &str) -> bool {
@@ -86,10 +154,6 @@ pub(crate) fn rewrite(
     let mut variant_pending = false;
     let mut has_segments = false;
     for line in lines {
-        ensure!(
-            output.len() <= MAX_PLAYLIST_BYTES * 2,
-            "rewritten HLS playlist too large"
-        );
         let (tag, attributes) = line.split_once(':').unwrap_or((line, ""));
         let resource = match tag {
             "#EXT-X-ENDLIST" => {
@@ -129,20 +193,23 @@ pub(crate) fn rewrite(
             }
         };
         if let Some(resource) = resource {
-            output.push_str(tag);
-            output.push(':');
-            output.push_str(&rewrite_attributes(
-                attributes,
-                resource,
-                tag == "#EXT-X-KEY",
-                tag != "#EXT-X-MEDIA",
-                &mut proxy,
-            )?);
-            output.push('\n');
+            append_rewritten(&mut output, tag)?;
+            append_rewritten(&mut output, ":")?;
+            append_rewritten(
+                &mut output,
+                &rewrite_attributes(
+                    attributes,
+                    resource,
+                    tag == "#EXT-X-KEY",
+                    tag != "#EXT-X-MEDIA",
+                    &mut proxy,
+                )?,
+            )?;
+            append_rewritten(&mut output, "\n")?;
             continue;
         }
         if line.is_empty() || line.starts_with('#') {
-            output.push_str(line);
+            append_rewritten(&mut output, line)?;
         } else {
             let resource = if std::mem::take(&mut variant_pending) {
                 Resource::Playlist
@@ -150,14 +217,10 @@ pub(crate) fn rewrite(
                 has_segments = true;
                 Resource::Media
             };
-            output.push_str(&proxy(resource, line)?);
+            append_rewritten(&mut output, &proxy(resource, line)?)?;
         }
-        output.push('\n');
+        append_rewritten(&mut output, "\n")?;
     }
-    ensure!(
-        output.len() <= MAX_PLAYLIST_BYTES * 2,
-        "rewritten HLS playlist too large"
-    );
     ensure!(!variant_pending, "missing HLS variant URI");
     ensure!(!master || !has_segments, "mixed HLS playlist types");
     ensure!(master || end, "HLS media playlist has no end marker");
@@ -172,7 +235,8 @@ fn rewrite_attributes(
     proxy: &mut impl FnMut(Resource, &str) -> Result<String>,
 ) -> Result<String> {
     let mut quoted = false;
-    let mut output = Vec::new();
+    let mut output = String::new();
+    let mut count = 0;
     let mut has_uri = false;
     let mut method = None;
     for attribute in attributes.split(|character| {
@@ -181,6 +245,10 @@ fn rewrite_attributes(
         }
         character == ',' && !quoted
     }) {
+        if count != 0 {
+            append_rewritten(&mut output, ",")?;
+        }
+        count += 1;
         let (name, value) = attribute.split_once('=').context("invalid HLS attribute")?;
         let name = name.trim();
         if name.eq_ignore_ascii_case("URI") {
@@ -191,7 +259,9 @@ fn rewrite_attributes(
                 .strip_prefix('"')
                 .and_then(|value| value.strip_suffix('"'))
                 .context("invalid HLS URI attribute")?;
-            output.push(format!("URI=\"{}\"", proxy(resource, uri)?));
+            append_rewritten(&mut output, "URI=\"")?;
+            append_rewritten(&mut output, &proxy(resource, uri)?)?;
+            append_rewritten(&mut output, "\"")?;
         } else {
             if resource == Resource::Key {
                 match name {
@@ -203,20 +273,20 @@ fn rewrite_attributes(
                     _ => {}
                 }
             }
-            output.push(attribute.to_owned());
+            append_rewritten(&mut output, attribute)?;
         }
     }
     ensure!(!quoted, "unterminated HLS attribute");
     if resource == Resource::Key {
         ensure!(
             (method == Some("AES-128") && has_uri)
-                || (allow_none && method == Some("NONE") && output.len() == 1),
+                || (allow_none && method == Some("NONE") && count == 1),
             "unsupported HLS key"
         );
     } else {
         ensure!(!require_uri || has_uri, "missing HLS URI attribute");
     }
-    Ok(output.join(","))
+    Ok(output)
 }
 
 pub(crate) fn available_playlist(
@@ -472,6 +542,39 @@ pub(crate) fn default_audio<'a>(canonical: &'a str, variant: &str) -> Option<&'a
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn entry_store_evicts_old_context_but_child_addresses_still_parse() {
+        let mut entries = Entries::default();
+        let source: Arc<str> = Arc::from("a".repeat(ENTRY_BYTES_LIMIT / 2));
+        let first = entries.remember(source.clone(), "1".repeat(ENTRY_ID_LENGTH));
+        let second = entries.remember(source.clone(), "2".repeat(ENTRY_ID_LENGTH));
+        assert_eq!(entries.lookup(&first).as_deref(), Some(source.as_ref()));
+        entries.remember(source.clone(), "3".repeat(ENTRY_ID_LENGTH));
+        assert!(entries.lookup(&second).is_none());
+        assert!(entries.lookup(&first).is_some());
+        assert_eq!(entries.bytes, ENTRY_BYTES_LIMIT);
+        let path = format!("hls/media/entry-id/{second}/https://example.com/video.ts");
+        let (resource, entry, child) = playback_route(&path);
+        assert!(resource == Some(Resource::Media));
+        assert_eq!(entry, Some(second.as_str()));
+        assert_eq!(child, "https://example.com/video.ts");
+    }
+
+    #[test]
+    fn oversized_rewrite_fails_before_appending_the_next_reference() {
+        let large_uri = "a".repeat(MAX_REWRITTEN_BYTES / 2);
+        let input =
+            "#EXTM3U\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n#EXTINF:1,\nc.ts\n#EXT-X-ENDLIST\n";
+        let mut attempts = 0;
+        let error = rewrite(input, |_, _| {
+            attempts += 1;
+            Ok(large_uri.clone())
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 2);
+        assert_eq!(error.to_string(), "rewritten HLS playlist too large");
+    }
+
     use super::*;
 
     #[test]

@@ -1,5 +1,8 @@
 import rpc from 'librsproxycache_napi.so';
 
+export type EventListener = (eventJson: string) => void;
+export type EventClearedListener = () => void;
+
 /** Process-wide proxy. Perform startup and shutdown off the UI thread. */
 export class ProxyCache {
   private constructor() {}
@@ -55,6 +58,67 @@ export class ProxyCache {
 
   static close(): void {
     rpc.close();
+  }
+
+  private static eventTimer: number | undefined;
+  private static clearingEvents: boolean = false;
+
+  /** Sets the reporting interval for new requests. Accepts 500 or 1000 ms. */
+  static setMetricsIntervalMs(intervalMs: number): void {
+    const error: string | null = rpc.setMetricsIntervalMs(intervalMs);
+    if (error !== null) {
+      throw new Error(error);
+    }
+  }
+
+  /** Register before start if startup errors are needed. Callbacks run in this ArkTS environment. */
+  static setEventListener(listener: EventListener): void {
+    if (ProxyCache.eventTimer !== undefined || ProxyCache.clearingEvents) {
+      throw new Error('An event listener is already registered or clearing');
+    }
+    rpc.openEventReader();
+    try {
+      const timer: number = setInterval(() => {
+        for (let i: number = 0; i < 32; i++) {
+          if (ProxyCache.clearingEvents || ProxyCache.eventTimer !== timer) {
+            return;
+          }
+          const eventJson: string | null = rpc.pollEventReader();
+          if (eventJson === null) {
+            return;
+          }
+          try {
+            listener(eventJson);
+          } catch (error) {
+            console.warn('RsProxyCache event listener threw an exception');
+          }
+        }
+      }, 25);
+      ProxyCache.eventTimer = timer;
+    } catch (error) {
+      rpc.closeEventReader();
+      throw new Error('Could not start the event dispatcher');
+    }
+  }
+
+  /** Call from the registering ArkTS environment. Completion follows the current callback. */
+  static clearEventListener(onCleared?: EventClearedListener): void {
+    rpc.assertEventReaderOwner();
+    const timer: number | undefined = ProxyCache.eventTimer;
+    if (timer !== undefined) {
+      ProxyCache.clearingEvents = true;
+      clearInterval(timer);
+      ProxyCache.eventTimer = undefined;
+      setTimeout(() => {
+        rpc.closeEventReader();
+        ProxyCache.clearingEvents = false;
+        if (onCleared !== undefined) {
+          onCleared();
+        }
+      }, 0);
+    } else if (onCleared !== undefined) {
+      setTimeout(() => onCleared(), 0);
+    }
   }
 
   /** Starts or joins an offline cache task and returns its JSON status. */

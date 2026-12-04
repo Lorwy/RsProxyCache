@@ -89,6 +89,10 @@ RPC_CACHE_DIR=./cache target/release/rs-proxy-cache clear 'https://media.example
 
 服务向标准错误输出带时间、级别和键值字段的日志。默认记录启动配置、缓存目录恢复、磁盘故障、回源失败和播放流中断。同类磁盘故障每 10 秒最多报告一次。使用 `RPC_LOG_LEVEL=debug` 可查看请求区间、缓存命中、回源状态码和响应头耗时。请求相关事件带有请求 ID，解析出有效源地址后还会附上哈希缓存键。日志省略签名 URL、鉴权头和 Cookie。
 
+## 播放事件和统计
+
+Rust 代理提供请求事件、回源和本地读取字节数及耗时。Rust 调用方通过 `Playback::subscribe_events()` 订阅。 [SDK 接入](sdk/README.md#播放事件和统计) · [设计决策](docs/adr/0011-playback-events-and-metrics.md)
+
 ## 验证
 
 开发机安装 Rust、Cargo 和 Python 3.11 或更新版本后，可运行：

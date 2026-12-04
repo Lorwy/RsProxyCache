@@ -6,6 +6,62 @@
 
 明确指定首尾的 Range 只回源所请求的区间或其中缺失的部分。开放区间和无 Range 的播放请求沿用单流读取，播放器断开时停止读取。播放器主动缓冲以及 HTTP/TCP 在途数据仍会产生流量。播放到末尾可以自然收齐整个文件。HLS 只读取播放器实际请求的列表、分片和密钥。 三端 SDK 默认按需播放，也可以由宿主显式发起离线下载。播放器读取完整视频后，符合条件的缓存仍可发布为本地可播放文件。
 
+## 播放事件和统计
+
+[设计决策与统计口径](../docs/adr/0011-playback-events-and-metrics.md)
+
+在获取代理播放地址前注册监听器。事件采用同一份 JSON，包含代理请求、
+回源、重定向、错误、请求终态，以及回源和本地缓存读取的字节统计。
+通过 `requestId` 关联请求。iOS 和 HarmonyOS 的监听器属于进程，注册可早于 `start` 并跨 `close` 保留。
+Android 的监听器属于一个 `ProxyCacheClient` 绑定，由缓存进程采集后经 Binder 转发。
+
+| 平台 | 注册 | 注销 | 派发线程 |
+|---|---|---|---|
+| iOS | `rpc_set_event_callback(callback, context)` | `rpc_clear_event_callback(on_cleared, completion_context)` | SDK 专用线程 |
+| Android | `client.setEventListener(listener)` | `client.clearEventListener()` | 客户端 Binder 线程 |
+| HarmonyOS | `ProxyCache.setEventListener(listener)` | `ProxyCache.clearEventListener(onCleared)` | 注册监听的 ArkTS 环境 |
+
+重复注册会报错。Android 的注册与注销同步生效：`setEventListener` 返回时订阅已就位，`clearEventListener` 返回时订阅已释放。
+Android 同一时间只有一个绑定持有订阅，其余注册请求报错；最后一个绑定解绑时缓存进程释放订阅，重新连接后由客户端自动恢复。
+注销会丢弃排队事件，在途回调结束后才通知完成。收到完成通知后可替换监听器。
+iOS 如需留存事件 JSON，应在回调返回前复制。宿主管理回调 context，在注销完成后释放。
+iOS 注册返回非空错误字符串时，用 `rpc_free_string` 释放。没有监听器时，iOS 的
+注销完成回调可能同步执行。各端均可从监听回调发起注销，无需同步等待完成。
+HarmonyOS 要求在注册监听器的 ArkTS 环境中调用注销。从其他 Worker 调用时会抛出异常，
+也不会调用完成回调。
+Android 与 HarmonyOS 通过桥接批量读取，每轮最多派发 32 条；空闲时每 25 ms 检查一次。
+
+队列为已接纳请求保留开始、错误和终态的空间。消费过慢时会收到 `event_gap`。
+`payload.skippedEvents` 是跳过的独立事件数量，`payload.skippedRequests` 是
+因队列容量不足而未接纳的新请求数量。
+
+| 事件 `type` | `payload` 主要字段 |
+|---|---|
+| `request_started` | `method`、`category`、`range` |
+| `origin_response` | 单次回源的 `url`、`httpStatus`、`hop`、`headersElapsedMs` |
+| `redirect` | `httpStatus`、`hop`、`fromUrl`、`toUrl`、`targetHost`、`allowed` |
+| `response` | 代理返回的 `httpStatus`、`contentLength`、`contentRange`、`contentType`、`headersElapsedMs`、`originBodyElapsedMs` |
+| `origin_bytes` | `deltaBytes`、`totalBytes`、`bytesPerSecond` |
+| `local_bytes` | `deltaBytes`、`totalBytes` |
+| `error` | `operation`、`code`、`stage`、`httpStatus`、`retryable`、`elapsedMs`，以及可用的读体耗时 |
+| `request_finished` | `reason`、`elapsedMs`、`bodyElapsedMs`、`originBodyElapsedMs`、`originBytes`、`localBytes` |
+| `event_gap` | `skippedEvents`、`skippedRequests` |
+
+`origin_host_denied` 表示域名不在白名单，`origin_address_denied` 表示解析地址不允许。
+源站返回 4xx/5xx 时使用 `origin_http_error`，代理自身返回 HTTP 错误且无更具体的错误码时使用
+`http_error`。播放地址参数无效时使用 `invalid_source_url`，代理未启动或停止时使用 `proxy_unavailable`。
+`playback_url` 错误事件的 `requestId` 和 `httpStatus` 均为 `null`。
+
+回源速率单位为字节/秒，耗时单位为毫秒。`originBodyElapsedMs` 是等待回源响应体的累计耗时，
+`bodyElapsedMs` 从代理响应头就绪开始计时。终态和失败事件提供当时的累计值。响应事件只包含
+在响应头就绪前已记录的回源读体耗时。未读取回源响应体时，`originBodyElapsedMs` 为 `null`。
+默认每 1000 ms 汇总一次字节统计。
+Android 调用 `client.setMetricsIntervalMs(500)`，HarmonyOS 调用 `ProxyCache.setMetricsIntervalMs(500)`，
+iOS 调用 `rpc_set_metrics_interval_ms(500)`，可将新请求改为每 500 ms 汇总。传 1000 恢复默认值。
+iOS 和 HarmonyOS 的配置跨 `close` 保留，Android 的配置属于缓存进程并在重新连接后由客户端重新应用。
+正在处理的请求沿用开始时的周期。iOS 注册或配置返回的错误字符串
+由调用方通过 `rpc_free_string` 释放。事件 URL 可能携带签名参数，上传或记录前请按宿主规则处理。
+
 ## Android
 
 在 Android Studio 打开 [sdk/android](android)。Gradle 根工程包含两个模块。
@@ -68,7 +124,7 @@ Media3 播放 HLS 需要加入与播放器版本一致的 `media3-exoplayer-hls`
 
 HLS 使用相同的 `source` 参数。可加 `--ez hls true` 显式设置 Media3 的媒体类型，并加 `--ez verifyTracks true` 在跳转成功后切换到可用的其他视频、音轨和字幕轨道，通过 `EventLogger` 检查实际加载的格式。验收已发布的明文 HLS 时，断网重启 App，使用同一个源地址生成新的代理播放地址。AES-128 HLS 的播放列表和密钥仍需回源。
 
-执行 `:app:connectedDebugAndroidTest` 检查双进程绑定、最后解绑和代理进程重启。提供 instrumentation 参数 `-e origin <受控源站地址>` 可同时验收网络流量。源站的 `/video.mp4` 应只收到一次 `bytes=4000-4031`（32 字节）；用支持 Range、强 ETag 的大文件作为 `/slow.mp4`，限速发送以模拟播放中途解绑，并检查源站在发送完整文件前断开。
+执行 `:app:connectedDebugAndroidTest` 检查双进程绑定、最后解绑、代理进程重启，以及事件订阅的注册冲突、释放和跨进程派发。提供 instrumentation 参数 `-e origin <受控源站地址>` 可同时验收网络流量与回源字节统计。源站的 `/video.mp4` 应只收到一次 `bytes=4000-4031`（32 字节）；用支持 Range、强 ETag 的大文件作为 `/slow.mp4`，限速发送以模拟播放中途解绑，并检查源站在发送完整文件前断开。
 
 ## iOS
 
@@ -92,7 +148,7 @@ xcodebuild -project sdk/ios/RsProxyCacheExample.xcodeproj -scheme RsProxyCacheEx
 
 验证缓存复用时，使用同一源地址完整下载后，关闭模拟器网络并重新启动 App，重新输入相同地址播放、拖动。AES-128 HLS 的播放列表及密钥仍需回源；源站和所有跨域重定向、HLS 资源域名都要加入白名单。示例的缓存容量为 64 MiB，待下载资源须小于容量。页面展示的是本机缓存文件，包括内部索引；不应手动修改这些文件。
 
-将 `target/sdk/RsProxyCache.xcframework` 链接到 Swift 工程。最低版本为 iOS 15，支持 arm64 真机与 arm64、x86_64 模拟器。它是静态 XCFramework，在 Xcode 中选择 **Do Not Embed**。链接检查覆盖三个架构及移动端播放接口。
+将 `target/sdk/RsProxyCache.xcframework` 链接到 Swift 工程。最低版本为 iOS 15，支持 arm64 真机与 arm64、x86_64 模拟器。它是静态 XCFramework，在 Xcode 中选择 **Do Not Embed**。链接检查覆盖三个架构及播放、事件监听和离线缓存接口。
 
 ```swift
 import Foundation
