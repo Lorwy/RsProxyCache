@@ -23,10 +23,14 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 
 REPO = Path(__file__).resolve().parents[2]
 BINARY = REPO / "target/debug/rs-proxy-cache"
 DATA = bytes(range(256)) * 4  # 1 KiB
+# Distinct content for the "new signature" version in scenario 9; differs in
+# every byte (including the first 100) so stitched stale cache cannot pass.
+DATA2 = bytes(b ^ 0xFF for b in range(256)) * 4
 
 
 class Origin(http.server.BaseHTTPRequestHandler):
@@ -43,7 +47,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         server = self.server
-        server.hits.append((self.headers.get("Host", ""), self.path))
+        server.hits.append((self.headers.get("Host", ""), self.path, self.headers.get("Range", "")))
         route = server.routes.get(self.path.split("?")[0])
         if route is None:
             self.send_response(404)
@@ -57,26 +61,32 @@ class Origin(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        # kind == "data": serve DATA with single-range support and a strong ETag.
+        # kind in ("data", "versioned"): serve bytes with single-range support
+        # and a strong ETag. "versioned" picks content by the ?v= parameter but
+        # keeps the SAME ETag, so only the final URL identity changes.
+        payload = DATA
+        if kind == "versioned":
+            query = urllib.parse.parse_qs(self.path.partition("?")[2])
+            payload = DATA if query.get("v", ["0"])[0] == "0" else DATA2
         range_header = self.headers.get("Range")
-        body = DATA
+        body = payload
         if range_header:
             closed = re.fullmatch(r"bytes=(\d+)-(\d*)", range_header)
             suffix = re.fullmatch(r"bytes=-(\d+)", range_header)
             if closed:
                 start = int(closed[1])
-                end = int(closed[2]) if closed[2] else len(DATA) - 1
+                end = int(closed[2]) if closed[2] else len(payload) - 1
             elif suffix:
-                start, end = len(DATA) - int(suffix[1]), len(DATA) - 1
+                start, end = len(payload) - int(suffix[1]), len(payload) - 1
             else:
                 self.send_response(400)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            end = min(end, len(DATA) - 1)
-            body = DATA[start:end + 1]
+            end = min(end, len(payload) - 1)
+            body = payload[start:end + 1]
             self.send_response(206)
-            self.send_header("Content-Range", f"bytes {start}-{end}/{len(DATA)}")
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
         else:
             self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -145,16 +155,19 @@ def main():
     node_port = node.server_address[1]
     sched = f"http://127.0.0.1:{sched_port}"
     token = iter(range(1000))
+    version = iter(range(2))
 
     scheduler.routes = {
         "/stable.mp4": ("redirect", lambda h: f"http://localhost:{node_port}/stable.mp4"),
         "/signed.mp4": ("redirect", lambda h: f"http://node-a.localhost:{node_port}/signed.mp4?token={next(token)}"),
+        "/versioned.mp4": ("redirect", lambda h: f"http://node-a.localhost:{node_port}/versioned.mp4?v={next(version, 1)}"),
         "/chain.mp4": ("redirect", lambda h: f"http://node-a.localhost:{node_port}/hop"),
         "/loop.mp4": ("redirect", lambda h: f"{sched}/loop.mp4"),
     }
     node.routes = {
         "/stable.mp4": ("data", None),
         "/signed.mp4": ("data", None),
+        "/versioned.mp4": ("versioned", None),
         "/final.mp4": ("data", None),
         "/hop": ("redirect", lambda h: f"http://node-b.localhost:{node_port}/final.mp4"),
     }
@@ -213,7 +226,7 @@ def main():
     def _star_chain(p):
         s1, b1 = p.get(sched + "/signed.mp4")
         s2, b2 = p.get(sched + "/chain.mp4")
-        hosts_seen = sorted({h.split(":")[0] for h, _ in node.hits})
+        hosts_seen = sorted({h.split(":")[0] for h, _, _ in node.hits})
         ok = (s1, b1) == (200, DATA) and (s2, b2) == (200, DATA) \
             and hosts_seen == ["node-a.localhost", "node-b.localhost"]
         return ok, f"signed={s1}, chain={s2}, node hosts={hosts_seen}"
@@ -243,17 +256,20 @@ def main():
     scenario("full replay hits cache despite signature change", "127.0.0.1,*.localhost", _signed_full_replay)
 
     # 9. Partial cache + changed signature: gap-fill revalidates against the
-    #    final URL, the representation identity differs, cached bytes are
-    #    invalidated and the file is re-fetched.
+    #    final URL. The first resolve serves v0 bytes; every later resolve
+    #    serves DIFFERENT v1 bytes under the SAME strong ETag, so stitching
+    #    stale cached bytes fails the body assertion. After invalidation the
+    #    proxy re-resolves the entry and must refetch the full range from 0.
     def _signed_partial_gap(p):
-        s1, b1 = p.get(sched + "/signed.mp4", "0-99")
+        s1, b1 = p.get(sched + "/versioned.mp4", "0-99")
         time.sleep(0.5)
         hits_before = len(node.hits)
-        s2, b2 = p.get(sched + "/signed.mp4")
-        ok = (s1, b1) == (206, DATA[:100]) and (s2, b2) == (200, DATA) \
-            and len(node.hits) > hits_before
-        return ok, (f"partial={s1}, full={s2}, node hits {hits_before}->{len(node.hits)} "
-                    f"(changed final URL invalidates partial cache)")
+        s2, b2 = p.get(sched + "/versioned.mp4")
+        refetch = node.hits[hits_before:]
+        full_range = bool(refetch) and refetch[-1][2].startswith("bytes=0-")
+        ok = (s1, b1) == (206, DATA[:100]) and (s2, b2) == (200, DATA2) and full_range
+        return ok, (f"partial={s1}, full={s2}, refetch ranges={[r for _, _, r in refetch]} "
+                    f"(new-version bytes prove stale cache invalidated)")
     scenario("partial cache invalidated by signature change", "127.0.0.1,*.localhost", _signed_partial_gap)
 
     # 10. Standalone startup refuses `*` combined with private origins
