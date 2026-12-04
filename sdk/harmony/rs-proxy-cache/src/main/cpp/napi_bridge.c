@@ -5,9 +5,6 @@
 
 extern char *rpc_start(const char *, uint64_t, const char *, const char *, const char *);
 extern char *rpc_playback_url(const char *);
-extern char *rpc_download_start(const char *, uint64_t);
-extern char *rpc_download_progress(const char *);
-extern char *rpc_download_cancel(const char *);
 extern void rpc_close(void);
 extern void rpc_free_string(char *);
 extern void rpc_ohos_enable_acceptance_log(void);
@@ -119,35 +116,6 @@ static napi_value playback_url(napi_env env, napi_callback_info info) {
     return string_call(env, info, rpc_playback_url);
 }
 
-static napi_value download_start(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value args[2];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
-    if (argc < 2) {
-        napi_throw_type_error(env, NULL, "expected source and bandwidth");
-        return NULL;
-    }
-    char *source = utf8_arg(env, args[0]);
-    int64_t bandwidth = -1;
-    napi_get_value_int64(env, args[1], &bandwidth);
-    if (!source || bandwidth < 0) {
-        free(source);
-        napi_throw_type_error(env, NULL, "expected string source and non-negative bandwidth");
-        return NULL;
-    }
-    char *result = rpc_download_start(source, (uint64_t)bandwidth);
-    free(source);
-    return string_or_null(env, result);
-}
-
-static napi_value download_progress(napi_env env, napi_callback_info info) {
-    return string_call(env, info, rpc_download_progress);
-}
-
-static napi_value download_cancel(napi_env env, napi_callback_info info) {
-    return string_call(env, info, rpc_download_cancel);
-}
-
 static napi_value close_proxy(napi_env env, napi_callback_info info) {
     rpc_close();
     napi_value undefined = NULL;
@@ -168,9 +136,6 @@ static napi_value init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"start", NULL, start, NULL, NULL, NULL, napi_default, NULL},
         {"playbackUrl", NULL, playback_url, NULL, NULL, NULL, napi_default, NULL},
-        {"downloadStart", NULL, download_start, NULL, NULL, NULL, napi_default, NULL},
-        {"downloadProgress", NULL, download_progress, NULL, NULL, NULL, napi_default, NULL},
-        {"downloadCancel", NULL, download_cancel, NULL, NULL, NULL, napi_default, NULL},
         {"close", NULL, close_proxy, NULL, NULL, NULL, napi_default, NULL},
         {"enableAcceptanceLog", NULL, enable_acceptance_log, NULL, NULL, NULL, napi_default, NULL},
     };

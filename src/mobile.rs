@@ -180,49 +180,6 @@ mod ffi {
     }
 
     #[unsafe(no_mangle)]
-    unsafe extern "C" fn rpc_download_start(source: *const c_char, bandwidth: u64) -> *mut c_char {
-        let result = (|| -> Result<String> {
-            let source = unsafe { input(source)? };
-            let instance = INSTANCE.lock().unwrap();
-            let instance = instance.as_ref().context("proxy is closed")?;
-            ensure!(!instance.server.is_finished(), "proxy stopped unexpectedly");
-            let _context = instance._runtime.enter();
-            let (status, progress) = instance
-                .playback
-                .start_download(source, (bandwidth != 0).then_some(bandwidth))?;
-            let mut response = serde_json::to_value(progress)?;
-            response["conflict"] = (status == http::StatusCode::CONFLICT).into();
-            Ok(response.to_string())
-        })();
-        result.map(output).unwrap_or(ptr::null_mut())
-    }
-
-    fn download_progress(source: &str, cancel: bool) -> Option<String> {
-        let instance = INSTANCE.lock().unwrap();
-        let instance = instance.as_ref()?;
-        let progress = instance.playback.download_progress(source, cancel)?;
-        serde_json::to_string(&progress).ok()
-    }
-
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn rpc_download_progress(source: *const c_char) -> *mut c_char {
-        unsafe { input(source) }
-            .ok()
-            .and_then(|source| download_progress(source, false))
-            .map(output)
-            .unwrap_or(ptr::null_mut())
-    }
-
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn rpc_download_cancel(source: *const c_char) -> *mut c_char {
-        unsafe { input(source) }
-            .ok()
-            .and_then(|source| download_progress(source, true))
-            .map(output)
-            .unwrap_or(ptr::null_mut())
-    }
-
-    #[unsafe(no_mangle)]
     extern "C" fn rpc_close() {
         close();
     }
@@ -238,6 +195,32 @@ mod ffi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_proxy_has_no_offline_download_route() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        start(directory.path().to_owned(), 4096, "example.com", "", "").unwrap();
+        let address = playback_url("https://example.com/movie.mp4").unwrap();
+        let endpoint = address
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        let mut connection = TcpStream::connect(endpoint).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        connection.write_all(b"POST /rpc/v1/offline/https://example.com/movie.mp4 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        connection.read_to_string(&mut response).unwrap();
+        close();
+        assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
+    }
 
     #[test]
     fn playback_signature_covers_the_exact_source() {

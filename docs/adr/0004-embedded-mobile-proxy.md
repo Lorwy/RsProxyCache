@@ -1,6 +1,6 @@
 # 在 Android 和 iOS App 内运行代理
 
-Android 的实例归属和启停方式见 [ADR 0009](0009-android-bound-cache-service.md)。
+Android 的实例归属和启停方式见 [ADR 0010](0010-android-bound-cache-service.md)。
 
 移动端采用内嵌代理，代理在宿主 App 内运行，视频字节缓存在设备上。Android 和 iOS 首版仅支持通过 HTTP Range 读取的单文件 MP4。
 

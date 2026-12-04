@@ -1,8 +1,7 @@
 # Emulator acceptance app
 
 A minimal HarmonyOS app that exercises the `rs-proxy-cache` HAR end to end on a
-DevEco emulator: proxy startup, AVPlayer first frame, mid-stream seek, offline
-download with cancel/restart, published-file check, and replay from the cache
+DevEco emulator: proxy startup, AVPlayer first frame, mid-stream seek, optional published-file check, and replay from the cache
 after a process restart.
 
 ## Build and sign
@@ -34,10 +33,8 @@ Launch with `aa start -a EntryAbility -b <bundleName>` and pass parameters:
   private origins).
 - `--ps cacheRun <name>` — cache directory suffix; reuse it across launches to
   verify persistence.
-- `--ps downloadCycle true` — run the offline download cancel/restart cycle.
 - `--ps hls true` — expect a published `.m3u8` instead of the source file name.
-- `--ps fileCheck false` — skip the published-file assertion.
-- `--pi cancelAfterBytes <n>` — cancel the first download after `n` bytes.
+- `--ps fileCheck true` — assert that playback has published a complete cached file.
 - `--pi expectedBytes <n>` — assert the published file size equals `n`
   (known source length); omit to only require a non-empty file.
 - `--ps rawUrl <url>` — debug hook: play a URL directly, bypassing the proxy.
@@ -47,8 +44,7 @@ can poll `hdc shell hilog -x -T RpcAcceptance` and assert the markers:
 
 ```
 PROXY_STARTED → FIRST_FRAME PASS → SEEK PASS →
-DOWNLOAD_STARTED → DOWNLOAD_CANCELLED → DOWNLOAD_COMPLETED →
-FILE PASS → ACCEPTANCE PASSED
+[FILE PASS] → ACCEPTANCE PASSED
 ```
 
 The assertions are strict, so a run cannot pass without performing the action:
@@ -58,8 +54,6 @@ The assertions are strict, so a run cannot pass without performing the action:
 - `SEEK` issues a forward seek and waits for `seekDone`, asserting the landing
   position is within 1.5 s of a target at least 5 s ahead of the pre-seek
   position. Natural playback reaching the target does not satisfy it.
-- `DOWNLOAD_CANCELLED` requires the `OfflineDownload` state to actually become
-  `cancelled`; a missed cancel throws and fails the run.
 
 `ACCEPTANCE FAILED <reason>` terminates a run. Force-stop the app between runs
 that change `source`, because the proxy is process-wide and starts once.
