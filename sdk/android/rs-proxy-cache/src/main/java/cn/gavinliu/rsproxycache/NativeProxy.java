@@ -16,8 +16,13 @@ final class NativeProxy {
     static native String nativeStart(byte[] directory, long capacity, byte[] hosts,
                                      byte[] headers, byte[] scope);
     static native String nativePlaybackUrl(byte[] source);
+    static native String nativeCacheStatus(byte[] source);
     static native String nativeDownloadStart(byte[] source, long bandwidth);
     static native String nativeDownloadProgress(byte[] source);
     static native String nativeDownloadCancel(byte[] source);
+    static native String nativeSetMetricsIntervalMs(int intervalMs);
+    static native long nativeOpenEventReader();
+    static native String nativePollEventReader(long reader);
+    static native void nativeCloseEventReader(long reader);
     static native void close();
 }

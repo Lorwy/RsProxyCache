@@ -394,6 +394,18 @@ impl Cache {
         }
     }
 
+    /// Whether the source has a complete local publication, including HLS dependencies.
+    /// Returns None if the cache cannot be inspected.
+    pub fn is_published(&self, source: &str) -> Option<bool> {
+        let mut index = self.index.lock().unwrap();
+        if !self.refresh_index(&mut index) {
+            return None;
+        }
+        Some(index.published(&key(source)).is_some_and(|entry| {
+            index.valid_published_graph(entry, &mut HashSet::new())
+        }))
+    }
+
     pub(crate) async fn retry_media_publication(self: &Arc<Self>, source: &str) -> Result<()> {
         let key = key(source);
         let Some(metadata) = self.metadata(&key) else {
@@ -1624,6 +1636,26 @@ mod tests {
             source,
             format!("#EXTM3U\n#EXTINF:1,\n{SOURCE}\n#EXT-X-ENDLIST\n"),
         );
+    }
+
+    #[tokio::test]
+    async fn cache_completion_checks_published_media_and_playlist_dependencies() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Cache::open(directory.path().to_owned(), 4096, "").unwrap();
+        let version = cache
+            .adopt(SOURCE, metadata(Some("\"v1\"")), cache.refresh())
+            .unwrap();
+        store(&cache, &version, 0..50).await;
+        observe_variant(&cache, FIRST);
+        assert_eq!(cache.is_published(SOURCE), Some(false));
+        assert_eq!(cache.is_published(FIRST), Some(false));
+
+        store(&cache, &version, 50..100).await;
+        assert_eq!(cache.is_published(SOURCE), Some(true));
+        assert_eq!(cache.is_published(FIRST), Some(true));
+        fs::remove_file(directory.path().join("example.test/video.mp4")).unwrap();
+        assert_eq!(cache.is_published(SOURCE), Some(false));
+        assert_eq!(cache.is_published(FIRST), Some(false));
     }
 
     #[tokio::test]

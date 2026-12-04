@@ -3,27 +3,63 @@ package cn.gavinliu.rsproxycache;
 import android.app.Service;
 import android.content.Intent;
 import android.os.IBinder;
+import android.os.RemoteCallbackList;
+import android.os.RemoteException;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 /** Private bound service in :rsproxycache. Start, signing and teardown run in lifecycle order. */
 public final class ProxyCacheService extends Service {
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
+    /** Sole owner of the native event subscription: reader handles are only used on this thread. */
+    private static final ScheduledExecutorService EVENTS = Executors.newSingleThreadScheduledExecutor(task -> {
+        Thread thread = new Thread(task, "rsproxycache-events");
+        thread.setDaemon(true);
+        return thread;
+    });
     private Endpoint endpoint;
 
     private final class Endpoint extends IProxyCache.Stub {
         volatile boolean detached;
         ProxyCacheConfig activeConfig;
+        private final RemoteCallbackList<IProxyCacheEvents> eventCallbacks = new RemoteCallbackList<>();
+        private IProxyCacheEvents eventOwner; // Only accessed on EVENTS.
+        private long eventReader;
+        private ScheduledFuture<?> eventPump;
+        private long nextDeliveryId;
+        private long pendingDeliveryId;
+        private long skippedEvents;
+        private long skippedRequests;
+        private long gapTimestamp;
 
         @Override public String playbackUrl(String source) {
-            return run(true, () -> requireSource(NativeProxy.nativePlaybackUrl(NativeProxy.utf8(source))));
+            final byte[] encoded;
+            try {
+                encoded = NativeProxy.utf8(source);
+            } catch (IllegalArgumentException | NullPointerException invalid) {
+                NativeProxy.nativePlaybackUrl(null);
+                throw invalid;
+            }
+            return run(true, () -> requireSource(NativeProxy.nativePlaybackUrl(encoded)));
         }
 
         @Override public String startDownload(String source, long bandwidth) {
             if (bandwidth < 0) throw new IllegalArgumentException("Negative HLS bandwidth");
             return run(true, () -> requireSource(NativeProxy.nativeDownloadStart(NativeProxy.utf8(source), bandwidth)));
+        }
+
+        @Override public String cacheStatus(String source) {
+            if (source == null || source.indexOf(0) >= 0) return null;
+            return run(false, () -> NativeProxy.nativeCacheStatus(NativeProxy.utf8(source)));
         }
 
         @Override public String downloadProgress(String source) {
@@ -32,6 +68,148 @@ public final class ProxyCacheService extends Service {
 
         @Override public String cancelDownload(String source) {
             return run(false, () -> NativeProxy.nativeDownloadCancel(NativeProxy.utf8(source)));
+        }
+
+        @Override public String setMetricsIntervalMs(int intervalMs) {
+            return NativeProxy.nativeSetMetricsIntervalMs(intervalMs);
+        }
+
+        @Override public String setEventListener(IProxyCacheEvents listener) {
+            if (listener == null) return "An event listener is required";
+            return updateEvents(() -> {
+                if (detached) return "Proxy connection closed";
+                if (eventCallbacks.getRegisteredCallbackCount() != 0)
+                    return "An event listener is already registered";
+                // A dead client's reader may still hold events for its old subscription.
+                stopEvents();
+                if (!eventCallbacks.register(listener)) return "Event listener is unavailable";
+                eventOwner = listener;
+                eventReader = NativeProxy.nativeOpenEventReader();
+                if (eventReader == 0) {
+                    stopEvents();
+                    return "Could not open the event subscription";
+                }
+                eventPump = EVENTS.scheduleWithFixedDelay(this::pumpEvents, 25, 25, TimeUnit.MILLISECONDS);
+                return null;
+            }, () -> clearEvents(listener));
+        }
+
+        @Override public String clearEventListener(IProxyCacheEvents listener) {
+            return updateEvents(() -> {
+                clearEvents(listener);
+                return null;
+            }, null);
+        }
+
+        @Override public void acknowledgeEvent(IProxyCacheEvents listener, long deliveryId) {
+            EVENTS.execute(() -> {
+                if (deliveryId != 0 && pendingDeliveryId == deliveryId && ownsEvents(listener)) {
+                    pendingDeliveryId = 0;
+                    pumpEvents();
+                }
+            });
+        }
+
+        private String updateEvents(Callable<String> change, Runnable onFailure) {
+            Future<String> pending = EVENTS.submit(change);
+            try {
+                return pending.get(5, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                rollbackRegistration(pending, onFailure);
+                return "Interrupted while updating the event subscription";
+            } catch (ExecutionException | TimeoutException busy) {
+                rollbackRegistration(pending, onFailure);
+                return "Event subscription is busy";
+            }
+        }
+
+        private void rollbackRegistration(Future<String> pending, Runnable rollback) {
+            if (rollback != null) {
+                pending.cancel(false);
+                EVENTS.execute(rollback);
+            }
+        }
+
+        private void clearEvents(IProxyCacheEvents listener) {
+            if (ownsEvents(listener)) stopEvents();
+        }
+
+        private boolean ownsEvents(IProxyCacheEvents listener) {
+            return eventOwner != null && listener != null && eventOwner.asBinder().equals(listener.asBinder());
+        }
+
+        private void stopEvents() {
+            if (eventOwner != null) {
+                eventCallbacks.unregister(eventOwner);
+                eventOwner = null;
+            }
+            if (eventPump != null) {
+                eventPump.cancel(false);
+                eventPump = null;
+            }
+            if (eventReader != 0) {
+                NativeProxy.nativeCloseEventReader(eventReader);
+                eventReader = 0;
+            }
+            pendingDeliveryId = 0;
+            skippedEvents = 0;
+            skippedRequests = 0;
+            gapTimestamp = 0;
+        }
+
+        /** Keep one Binder delivery in flight so the Rust queue can account for a slow listener. */
+        private void pumpEvents() {
+            if (detached || eventCallbacks.getRegisteredCallbackCount() == 0) {
+                stopEvents();
+                return;
+            }
+            if (pendingDeliveryId != 0) return;
+            boolean reportGap = skippedEvents != 0 || skippedRequests != 0;
+            String event = reportGap
+                    ? "{\"version\":1,\"type\":\"event_gap\",\"sourceUrl\":null,\"sourceId\":null,"
+                            + "\"url\":null,\"resourceId\":null,"
+                            + "\"requestId\":null,\"timestampMonotonicMs\":" + gapTimestamp
+                            + ",\"payload\":{\"skippedEvents\":" + skippedEvents
+                            + ",\"skippedRequests\":" + skippedRequests + "}}"
+                    : NativeProxy.nativePollEventReader(eventReader);
+            if (event == null) return;
+            long deliveryId = ++nextDeliveryId;
+            try {
+                eventOwner.onEvent(deliveryId, event);
+                pendingDeliveryId = deliveryId;
+                if (reportGap) {
+                    skippedEvents = 0;
+                    skippedRequests = 0;
+                }
+            } catch (RemoteException undelivered) {
+                if (!eventOwner.asBinder().isBinderAlive()) {
+                    stopEvents();
+                } else if (!reportGap) {
+                    recordUndeliveredEvent(event);
+                }
+            }
+        }
+
+        private void recordUndeliveredEvent(String event) {
+            try {
+                JSONObject message = new JSONObject(event);
+                gapTimestamp = message.getLong("timestampMonotonicMs");
+                if ("event_gap".equals(message.getString("type"))) {
+                    JSONObject payload = message.getJSONObject("payload");
+                    skippedEvents = payload.getLong("skippedEvents");
+                    skippedRequests = payload.getLong("skippedRequests");
+                    return;
+                }
+            } catch (JSONException malformed) {
+                // Count the failed delivery even if the JSON could not be read.
+            }
+            skippedEvents = 1;
+        }
+
+        /** Drops the client callbacks and releases the native subscription on the event thread. */
+        void closeEvents() {
+            EVENTS.execute(this::stopEvents);
         }
 
         private String requireSource(String result) {
@@ -80,6 +258,7 @@ public final class ProxyCacheService extends Service {
         if (old == null) return;
         if (old.detached) return;
         old.detached = true;
+        old.closeEvents();
         WORKER.execute(() -> {
             if (old.activeConfig != null) {
                 NativeProxy.close();

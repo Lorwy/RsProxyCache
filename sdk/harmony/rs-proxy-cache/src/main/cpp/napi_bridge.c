@@ -1,16 +1,29 @@
 #include <napi/native_api.h>
 #include <hilog/log.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 extern char *rpc_start(const char *, uint64_t, const char *, const char *, const char *);
 extern char *rpc_playback_url(const char *);
 extern char *rpc_download_start(const char *, uint64_t);
 extern char *rpc_download_progress(const char *);
+extern char *rpc_cache_status(const char *);
 extern char *rpc_download_cancel(const char *);
 extern void rpc_close(void);
 extern void rpc_free_string(char *);
 extern void rpc_ohos_enable_acceptance_log(void);
+
+extern char *rpc_set_metrics_interval_ms(uint32_t);
+extern void *rpc_open_event_reader(void);
+extern char *rpc_poll_event_reader(void *);
+extern void rpc_close_event_reader(void *);
+extern bool rpc_event_reader_can_clear(const void *);
+
+typedef struct {
+    void *reader;
+} EventBridge;
 
 /* Fixed-signature hilog wrapper for the Rust acceptance log bridge. Calling
  * the variadic OH_LOG_Print from C lets the compiler emit the correct
@@ -29,7 +42,8 @@ static char *utf8_arg(napi_env env, napi_value value) {
     char *buffer = malloc(length + 1);
     if (!buffer) return NULL;
     size_t copied = 0;
-    if (napi_get_value_string_utf8(env, value, buffer, length + 1, &copied) != napi_ok) {
+    if (napi_get_value_string_utf8(env, value, buffer, length + 1, &copied) != napi_ok
+            || memchr(buffer, '\0', copied)) {
         free(buffer);
         return NULL;
     }
@@ -101,13 +115,14 @@ static napi_value string_call(napi_env env, napi_callback_info info,
     size_t argc = 1;
     napi_value args[1];
     napi_get_cb_info(env, info, &argc, args, NULL, NULL);
-    if (argc < 1) {
-        napi_throw_type_error(env, NULL, "expected source");
-        return NULL;
-    }
-    char *source = utf8_arg(env, args[0]);
+    char *source = argc == 1 ? utf8_arg(env, args[0]) : NULL;
     if (!source) {
-        napi_throw_type_error(env, NULL, "source must be a string");
+        if (operation == rpc_cache_status) return string_or_null(env, NULL);
+        if (operation == rpc_playback_url) {
+            // Rust emits the same validation event as for Android's invalid input.
+            rpc_free_string(rpc_playback_url(NULL));
+        }
+        napi_throw_type_error(env, NULL, argc == 0 ? "expected source" : "source must be a string without embedded NUL");
         return NULL;
     }
     char *result = operation(source);
@@ -144,6 +159,10 @@ static napi_value download_progress(napi_env env, napi_callback_info info) {
     return string_call(env, info, rpc_download_progress);
 }
 
+static napi_value cache_status(napi_env env, napi_callback_info info) {
+    return string_call(env, info, rpc_cache_status);
+}
+
 static napi_value download_cancel(napi_env env, napi_callback_info info) {
     return string_call(env, info, rpc_download_cancel);
 }
@@ -164,8 +183,84 @@ static napi_value enable_acceptance_log(napi_env env, napi_callback_info info) {
     return undefined;
 }
 
+static napi_value set_metrics_interval(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    double interval = 0;
+    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    if (argc != 1 || napi_get_value_double(env, args[0], &interval) != napi_ok
+            || (interval != 500 && interval != 1000)) {
+        napi_throw_range_error(env, NULL, "metrics interval must be 500 or 1000 ms");
+        return NULL;
+    }
+    return string_or_null(env, rpc_set_metrics_interval_ms((uint32_t)interval));
+}
+
+static EventBridge *event_bridge(napi_env env, napi_callback_info info) {
+    void *data = NULL;
+    size_t argc = 0;
+    napi_get_cb_info(env, info, &argc, NULL, NULL, &data);
+    return data;
+}
+
+static napi_value open_event_reader(napi_env env, napi_callback_info info) {
+    EventBridge *bridge = event_bridge(env, info);
+    if (!bridge || bridge->reader || !(bridge->reader = rpc_open_event_reader())) {
+        napi_throw_error(env, NULL, "an event listener is already registered or clearing");
+        return NULL;
+    }
+    napi_value result = NULL;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
+static napi_value poll_event_reader(napi_env env, napi_callback_info info) {
+    EventBridge *bridge = event_bridge(env, info);
+    return string_or_null(env, bridge && bridge->reader ? rpc_poll_event_reader(bridge->reader) : NULL);
+}
+
+static napi_value assert_event_reader_owner(napi_env env, napi_callback_info info) {
+    EventBridge *bridge = event_bridge(env, info);
+    if (!rpc_event_reader_can_clear(bridge ? bridge->reader : NULL)) {
+        napi_throw_error(env, NULL, "clearEventListener must run in the ArkTS environment that registered it");
+        return NULL;
+    }
+    napi_value result = NULL;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
+static napi_value close_event_reader(napi_env env, napi_callback_info info) {
+    EventBridge *bridge = event_bridge(env, info);
+    if (bridge && bridge->reader) {
+        rpc_close_event_reader(bridge->reader);
+        bridge->reader = NULL;
+    }
+    napi_value result = NULL;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
+static void free_event_bridge(void *data) {
+    EventBridge *bridge = data;
+    if (bridge->reader) rpc_close_event_reader(bridge->reader);
+    free(bridge);
+}
+
 static napi_value init(napi_env env, napi_value exports) {
+    EventBridge *bridge = calloc(1, sizeof(*bridge));
+    if (!bridge || napi_add_env_cleanup_hook(env, free_event_bridge, bridge) != napi_ok) {
+        free(bridge);
+        napi_throw_error(env, NULL, "could not initialize the event bridge");
+        return NULL;
+    }
     napi_property_descriptor desc[] = {
+        {"setMetricsIntervalMs", NULL, set_metrics_interval, NULL, NULL, NULL, napi_default, NULL},
+        {"openEventReader", NULL, open_event_reader, NULL, NULL, NULL, napi_default, bridge},
+        {"pollEventReader", NULL, poll_event_reader, NULL, NULL, NULL, napi_default, bridge},
+        {"cacheStatus", NULL, cache_status, NULL, NULL, NULL, napi_default, NULL},
+        {"closeEventReader", NULL, close_event_reader, NULL, NULL, NULL, napi_default, bridge},
+        {"assertEventReaderOwner", NULL, assert_event_reader_owner, NULL, NULL, NULL, napi_default, bridge},
         {"start", NULL, start, NULL, NULL, NULL, napi_default, NULL},
         {"playbackUrl", NULL, playback_url, NULL, NULL, NULL, napi_default, NULL},
         {"downloadStart", NULL, download_start, NULL, NULL, NULL, napi_default, NULL},
