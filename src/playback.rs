@@ -337,9 +337,18 @@ impl Playback {
             .origin
             .fetch(source, Method::GET, Some(&requested.upstream()))
             .await?;
-        if matches!(requested, Requested::Whole)
-            && origin.status() == StatusCode::RANGE_NOT_SATISFIABLE
-        {
+        let retry_without_range = matches!(requested, Requested::Whole)
+            && match origin.status() {
+                StatusCode::RANGE_NOT_SATISFIABLE => true,
+                StatusCode::PARTIAL_CONTENT => {
+                    let (span, metadata) = partial_metadata(&origin)?;
+                    // Some redirect targets cap bytes=0-. Do not stitch this
+                    // response to another target or return it as a whole body.
+                    span.start == 0 && span.end < metadata.size
+                }
+                _ => false,
+            };
+        if retry_without_range {
             origin = self.origin.fetch(source, Method::GET, None).await?;
         }
 
@@ -347,7 +356,7 @@ impl Playback {
             && hls::playlist_type(origin.headers())
             && origin.status().is_success()
         {
-            if origin.status() == StatusCode::PARTIAL_CONTENT {
+            if !retry_without_range && origin.status() == StatusCode::PARTIAL_CONTENT {
                 // A source can cap an open-ended Range response. Fetch the complete manifest.
                 let (span, metadata) = partial_metadata(&origin)?;
                 if span != (0..metadata.size) {
