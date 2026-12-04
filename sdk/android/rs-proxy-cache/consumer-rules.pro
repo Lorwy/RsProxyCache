@@ -1,1 +1,1 @@
--keepclasseswithmembernames class cn.gavinliu.rsproxycache.ProxyCache { native <methods>; }
+-keepclasseswithmembernames class cn.gavinliu.rsproxycache.NativeProxy { native <methods>; }

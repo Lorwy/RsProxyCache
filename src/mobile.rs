@@ -240,6 +240,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn embedded_proxy_does_not_expose_standalone_offline_http_route() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        start(directory.path().to_owned(), 4096, "example.com", "", "").unwrap();
+        let address = playback_url("https://example.com/movie.mp4").unwrap();
+        let endpoint = address
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        let mut connection = TcpStream::connect(endpoint).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        connection.write_all(b"POST /rpc/v1/offline/https://example.com/movie.mp4 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        connection.read_to_string(&mut response).unwrap();
+        close();
+        assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
+    }
+
+    #[test]
     fn playback_signature_covers_the_exact_source() {
         let key = hmac::Key::new(hmac::HMAC_SHA256, &[1; 32]);
         let other_key = hmac::Key::new(hmac::HMAC_SHA256, &[2; 32]);

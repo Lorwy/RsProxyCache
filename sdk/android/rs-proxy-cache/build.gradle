@@ -4,6 +4,7 @@ plugins {
 
 android {
     namespace = 'cn.gavinliu.rsproxycache'
+    buildFeatures { aidl = true }
     compileSdk = 36
     ndkVersion = '28.2.13676358'
     defaultConfig {
