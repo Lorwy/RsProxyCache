@@ -506,6 +506,36 @@ clip.ts
         published = self.cache / "127.0.0.1" / "dispatch" / "movie.mp4"
         self.assertEqual(published.read_bytes(), self.origin.data)
 
+    def test_offline_after_partial_playback_retries_a_capped_redirected_gap(self):
+        self.start()
+        source = "/dispatch/warm.mp4"
+        target = "/node/movie.mp4?token=one"
+        self.origin.redirects[source] = target
+        self.assertEqual(self.get("0-39", path=source)[2], self.origin.data[:40])
+        self.origin.range_caps[target] = 80
+        self.origin.requests.clear()
+
+        # Explicit ranges must not silently accept a short gap or retry a full GET.
+        self.assertEqual(self.get("0-199", path=source)[0], 502)
+        self.assertEqual(
+            [span for method, path, span in self.origin.requests if method == "GET" and path == target],
+            ["bytes=40-199"],
+        )
+        published = self.cache / "127.0.0.1" / "dispatch" / "warm.mp4"
+        self.assertFalse(published.exists())
+        self.origin.requests.clear()
+
+        # An offline whole-file request can abandon the same gap and fetch a
+        # single complete representation before returning any media bytes.
+        task = self.await_offline_task(source)
+        self.assertEqual((task["state"], task["processed_bytes"]),
+                         ("completed", len(self.origin.data)))
+        self.assertEqual(
+            [span for method, path, span in self.origin.requests if method == "GET" and path == target],
+            ["bytes=40-199", None],
+        )
+        self.assertEqual(published.read_bytes(), self.origin.data)
+
     def test_short_explicit_range_is_not_published_as_a_whole_file(self):
         self.start()
         source = "/dispatch/movie.mp4"
