@@ -18,14 +18,22 @@ RPC_ORIGIN_HOSTS=media.example.com,cdn.example.com cargo run --release --locked
 
 | 环境变量 | 默认值 | 用途 |
 | --- | --- | --- |
-| `RPC_ORIGIN_HOSTS` | 必填 | 逗号分隔的精确主机名列表，每次重定向都重新校验 |
+| `RPC_ORIGIN_HOSTS` | 必填 | 逗号分隔的源站主机规则：精确主机名、`*.example.com` 子域通配，或单独一个 `*` 放行全部主机；每次重定向都重新校验 |
 | `RPC_LISTEN` | `127.0.0.1:8080` | 服务监听地址 |
 | `RPC_CACHE_DIR` | `./cache` | 单实例独占的磁盘缓存目录 |
 | `RPC_CACHE_BYTES` | `10737418240` | 缓存数据容量上限，单位为字节，按当前缓存作用域计 |
 | `RPC_LOG_LEVEL` | `info` | 标准错误日志级别，支持 `error`、`warn`、`info`、`debug`、`trace`、`off` |
-| `RPC_ALLOW_PRIVATE_ORIGINS` | `false` | 允许连接白名单内的非公网源站，例如内网 NAS |
+| `RPC_ALLOW_PRIVATE_ORIGINS` | `false` | 允许连接白名单内的非公网源站，例如内网 NAS；独立服务不允许与 `*` 同时启用 |
 | `RPC_ORIGIN_HEADERS` | 空 | JSON 对象，按显式 HTTPS 源站绑定的固定回源请求头 |
 | `RPC_CACHE_SCOPE` | 空 | 非敏感缓存作用域标签，绑定到缓存目录；配置固定回源请求头时必填 |
+
+源站白名单支持三种主机规则，逗号分隔、忽略大小写：
+
+- `media.example.com`：精确匹配单个主机名。
+- `*.example.com`：按点边界匹配任意层级子域（`a.example.com`、`a.b.example.com`），不含裸域 `example.com`，也不会命中 `evilexample.com`；需要裸域时两条都配。通配只允许最左侧一个 `*.`，其余位置出现 `*` 会在启动时报错。
+- `*`：放行全部主机，必须单独配置，不能与其他规则混写。
+
+每一跳重定向都重新校验主机规则。`*` 只放宽主机白名单，scheme、userinfo 检查照常生效；公网地址过滤有条件生效：独立服务在启动时拒绝 `*` 与 `RPC_ALLOW_PRIVATE_ORIGINS=true` 的组合，避免把为少量精确私有源站开的授权扩大到所有网络目的地，因此配置 `*` 时只能连接公网地址，需要访问私有源站的实例保留精确或通配规则。独立部署时配置 `*` 意味着本机任何进程都能通过代理访问公网内容，请仅在受控入口或内嵌代理（播放地址带实例签名）场景使用。302 调度到不可枚举节点域名的 CDN 业务可配置 `*`。缓存行为注意：完整缓存的重播不回源、照常命中；补齐缺口时按重定向后的最终源地址与强 `ETag` 判定内容身份，落点签名变化会使部分缓存作废重下。
 
 部分源站要求固定的请求头，例如 `Referer`、`User-Agent`、`Cookie` 或 `Authorization`。用 `RPC_ORIGIN_HEADERS` 把它们绑定到显式的 HTTPS 源站（`https://主机` 或 `https://主机:端口`），并同时配置一个非敏感的缓存作用域：
 

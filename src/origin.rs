@@ -74,15 +74,95 @@ pub struct OriginHeaders {
     headers: HeaderMap,
 }
 
+/// Origin host allowlist rules: exact hosts, leftmost-label wildcards
+/// (`*.example.com` matches subdomains at any depth on dot boundaries, not
+/// the apex), or a standalone `*` allowing every host. Rules only decide
+/// which hosts may be fetched; the public-address filter still applies.
+pub struct HostRules {
+    exact: HashSet<String>,
+    /// Stored with a leading dot so `ends_with` enforces the dot boundary.
+    suffixes: HashSet<String>,
+    any: bool,
+}
+
+impl HostRules {
+    pub fn is_empty(&self) -> bool {
+        !self.any && self.exact.is_empty() && self.suffixes.is_empty()
+    }
+
+    /// Whether the rules allow every host (`*`). The standalone service
+    /// rejects combining this with private origins: that would widen a
+    /// deployment's limited private authorization to every network target.
+    pub fn is_any(&self) -> bool {
+        self.any
+    }
+
+    pub fn len(&self) -> usize {
+        usize::from(self.any) + self.exact.len() + self.suffixes.len()
+    }
+
+    fn allows(&self, host: &str) -> bool {
+        self.any
+            || self.exact.contains(host)
+            || self
+                .suffixes
+                .iter()
+                .any(|suffix| host.ends_with(suffix.as_str()))
+    }
+}
+
 pub struct Origin {
-    hosts: HashSet<String>,
+    hosts: HostRules,
     allow_private: bool,
     headers: Vec<OriginHeaders>,
     tls: TlsConnector,
 }
 
 impl Origin {
-    pub fn new(hosts: HashSet<String>, allow_private: bool) -> Result<Self> {
+    /// Parses a comma-separated host rule list, as accepted by
+    /// `RPC_ORIGIN_HOSTS` and the mobile SDK startup configuration. Entries
+    /// are case-insensitive: an exact host, `*.suffix` for subdomains only,
+    /// or a standalone `*`. An empty list parses to empty rules; callers
+    /// decide whether that is an error.
+    pub fn parse_hosts(hosts: &str) -> Result<HostRules> {
+        let mut rules = HostRules {
+            exact: HashSet::new(),
+            suffixes: HashSet::new(),
+            any: false,
+        };
+        for entry in hosts.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let entry = entry.to_ascii_lowercase();
+            if entry == "*" {
+                rules.any = true;
+            } else if let Some(suffix) = entry.strip_prefix("*.") {
+                ensure!(
+                    !suffix.is_empty()
+                        && !suffix.starts_with('.')
+                        && !suffix.ends_with('.')
+                        && !suffix.contains("..")
+                        && suffix
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'),
+                    "invalid wildcard host rule {entry:?}"
+                );
+                rules.suffixes.insert(format!(".{suffix}"));
+            } else {
+                ensure!(
+                    !entry.bytes().any(|b| b.is_ascii_whitespace()
+                        || matches!(b, b'*' | b'/' | b'\\' | b'@' | b'#' | b'?')),
+                    "invalid host rule {entry:?}"
+                );
+                rules.exact.insert(entry);
+            }
+        }
+        ensure!(
+            !rules.any || (rules.exact.is_empty() && rules.suffixes.is_empty()),
+            "`*` must be the only host rule"
+        );
+        Ok(rules)
+    }
+
+    pub fn new(hosts: HostRules, allow_private: bool) -> Result<Self> {
         #[cfg(not(any(target_os = "android", target_env = "ohos")))]
         let tls = ClientConfig::with_platform_verifier()?;
         #[cfg(any(target_os = "android", target_env = "ohos"))]
@@ -94,7 +174,7 @@ impl Origin {
         Ok(Self::with_client_config(hosts, allow_private, tls))
     }
 
-    fn with_client_config(hosts: HashSet<String>, allow_private: bool, tls: ClientConfig) -> Self {
+    fn with_client_config(hosts: HostRules, allow_private: bool, tls: ClientConfig) -> Self {
         Self {
             hosts,
             allow_private,
@@ -193,7 +273,7 @@ impl Origin {
         let authority = uri.authority().context("missing source authority")?;
         ensure!(!authority.as_str().contains('@'), "userinfo is forbidden");
         ensure!(
-            self.hosts.contains(&host(&uri)?.to_ascii_lowercase()),
+            self.hosts.allows(&host(&uri)?.to_ascii_lowercase()),
             "source host is not allowed"
         );
         Ok(uri)
@@ -362,9 +442,95 @@ mod tests {
     use super::*;
 
     fn origin(json: &str) -> Origin {
-        Origin::new(["media.example.com".to_owned()].into_iter().collect(), false)
+        Origin::new(Origin::parse_hosts("media.example.com").unwrap(), false)
             .unwrap()
             .with_headers(Origin::parse_headers(json).unwrap())
+    }
+
+    fn rules(config: &str) -> HostRules {
+        Origin::parse_hosts(config).unwrap()
+    }
+
+    #[test]
+    fn exact_rules_match_one_host_case_insensitively() {
+        let origin = Origin::new(rules("Media.Example.com"), false).unwrap();
+        assert!(origin.validate("https://MEDIA.EXAMPLE.COM/v.mp4").is_ok());
+        assert!(
+            origin
+                .validate("https://sub.media.example.com/v.mp4")
+                .is_err()
+        );
+        assert!(origin.validate("https://example.com/v.mp4").is_err());
+    }
+
+    #[test]
+    fn wildcard_rules_match_subdomains_on_dot_boundaries() {
+        let origin = Origin::new(rules("*.tinman.cn"), false).unwrap();
+        assert!(origin.validate("https://a.tinman.cn/v.mp4").is_ok());
+        assert!(origin.validate("https://a.b.tinman.cn/v.mp4").is_ok());
+        assert!(origin.validate("https://A.TINMAN.CN/v.mp4").is_ok());
+        // The apex and lookalike hosts are not subdomains.
+        assert!(origin.validate("https://tinman.cn/v.mp4").is_err());
+        assert!(origin.validate("https://eviltinman.cn/v.mp4").is_err());
+        assert!(origin.validate("https://tinman.cn.evil.com/v.mp4").is_err());
+    }
+
+    #[test]
+    fn wildcard_and_exact_rules_combine() {
+        let origin = Origin::new(rules("tinman.cn,*.tinman.cn"), false).unwrap();
+        assert!(origin.validate("https://tinman.cn/v.mp4").is_ok());
+        assert!(origin.validate("https://a.tinman.cn/v.mp4").is_ok());
+        assert!(origin.validate("https://tinman.com/v.mp4").is_err());
+    }
+
+    #[test]
+    fn star_allows_every_host_but_keeps_uri_checks() {
+        assert!(rules("*").is_any());
+        assert!(!rules("a.com,*.b.com").is_any());
+        let origin = Origin::new(rules("*"), false).unwrap();
+        assert!(origin.validate("https://any.random.host/v.mp4").is_ok());
+        // The address filter is separate from host rules.
+        assert!(origin.validate("http://127.0.0.1/v.mp4").is_ok());
+        assert!(origin.validate("ftp://any.host/v.mp4").is_err());
+        assert!(origin.validate("https://user@any.host/v.mp4").is_err());
+    }
+
+    #[test]
+    fn star_must_be_the_only_rule() {
+        for config in ["*,a.com", "a.com,*", "*.a.com,*"] {
+            assert!(Origin::parse_hosts(config).is_err(), "{config}");
+        }
+        assert!(Origin::parse_hosts(" * ").unwrap().allows("a.com"));
+    }
+
+    #[test]
+    fn rejects_malformed_host_rules() {
+        for config in [
+            "*.",
+            "*..com",
+            "*.com.",
+            "*.*.com",
+            "*.a b.com",
+            "*.a/b.com",
+            "a*.com",
+            "a.*.com",
+            "a b.com",
+            "a/b.com",
+            "a\\b.com",
+            "user@a.com",
+            "a.com#x",
+        ] {
+            assert!(Origin::parse_hosts(config).is_err(), "{config}");
+        }
+    }
+
+    #[test]
+    fn empty_config_parses_to_empty_rules_and_duplicates_collapse() {
+        let empty = Origin::parse_hosts(" , ").unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert!(!empty.allows("a.com"));
+        assert_eq!(rules("a.com,A.COM,*.b.com,*.B.COM").len(), 2);
     }
 
     #[test]
@@ -447,10 +613,19 @@ mod tests {
                 .and_then(|headers| headers.get("cookie"))
                 .map(|value| value.to_str().unwrap().to_owned())
         };
-        assert_eq!(matched("https://media.example.com/v.mp4").as_deref(), Some("session=a"));
+        assert_eq!(
+            matched("https://media.example.com/v.mp4").as_deref(),
+            Some("session=a")
+        );
         // Host matching ignores case; the default port is explicit 443.
-        assert_eq!(matched("https://MEDIA.example.com:443/v.mp4").as_deref(), Some("session=a"));
-        assert_eq!(matched("https://cdn.example.com:8443/v.mp4").as_deref(), Some("session=b"));
+        assert_eq!(
+            matched("https://MEDIA.example.com:443/v.mp4").as_deref(),
+            Some("session=a")
+        );
+        assert_eq!(
+            matched("https://cdn.example.com:8443/v.mp4").as_deref(),
+            Some("session=b")
+        );
         // A different port, host, or plain HTTP receives nothing.
         assert_eq!(matched("https://media.example.com:8443/v.mp4"), None);
         assert_eq!(matched("https://other.example.com/v.mp4"), None);
@@ -508,7 +683,9 @@ mod tests {
                         let redirect = redirect.clone();
                         async move {
                             let path = request.uri().path().to_owned();
-                            log.lock().unwrap().push((path.clone(), request.headers().clone()));
+                            log.lock()
+                                .unwrap()
+                                .push((path.clone(), request.headers().clone()));
                             let response = if path == "/redirect" {
                                 Response::builder()
                                     .status(302)
@@ -519,7 +696,9 @@ mod tests {
                                 Response::builder()
                                     .status(200)
                                     .header(header::CONTENT_LENGTH, 2)
-                                    .body(http_body_util::Full::new(bytes::Bytes::from_static(b"ok")))
+                                    .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                                        b"ok",
+                                    )))
                                     .unwrap()
                             };
                             Ok::<_, std::convert::Infallible>(response)
@@ -541,10 +720,12 @@ mod tests {
             spawn_https_origin(Some(format!("https://127.0.0.1:{other_port}/final"))).await;
         let mut roots = rustls::RootCertStore::empty();
         roots
-            .add(rustls::pki_types::CertificateDer::from(LOOPBACK_CA.to_vec()))
+            .add(rustls::pki_types::CertificateDer::from(
+                LOOPBACK_CA.to_vec(),
+            ))
             .unwrap();
         let origin = Origin::with_client_config(
-            ["127.0.0.1".to_owned()].into_iter().collect(),
+            Origin::parse_hosts("127.0.0.1").unwrap(),
             true,
             ClientConfig::builder()
                 .with_root_certificates(roots)
@@ -559,7 +740,11 @@ mod tests {
 
         // A direct fetch over real TLS delivers the bound credential.
         let response = origin
-            .fetch(&format!("https://127.0.0.1:{port}/v.mp4"), Method::GET, None)
+            .fetch(
+                &format!("https://127.0.0.1:{port}/v.mp4"),
+                Method::GET,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
@@ -572,7 +757,11 @@ mod tests {
         // The redirect hop carries the credential to the bound origin only;
         // the unbound port on the same host receives none of it.
         let response = origin
-            .fetch(&format!("https://127.0.0.1:{port}/redirect"), Method::GET, None)
+            .fetch(
+                &format!("https://127.0.0.1:{port}/redirect"),
+                Method::GET,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), 200);

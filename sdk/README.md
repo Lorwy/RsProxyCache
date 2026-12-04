@@ -1,8 +1,10 @@
 # RsProxyCache SDK
 
-组件支持通过 HTTP Range 读取的单文件 MP4 和 HLS 点播。Android 的播放器绑定同一个私有 Service；iOS 和 HarmonyOS 在宿主进程内运行代理。请把缓存目录设置为 App 私有缓存目录，所有重定向目标也需要加入源站白名单。
+移动端 SDK 共用 Rust 的按需播放缓存，支持单文件 MP4 和 HLS 点播。Android 的播放器绑定同一个 App 私有 Service。iOS 和 HarmonyOS 在宿主进程内运行代理。请使用 App 私有缓存目录，并将所有重定向目标纳入源站白名单。`originHosts` 支持精确主机名、`*.example.com` 子域通配（不含裸域），或单独一个 `*` 放行全部主机。内嵌代理按实例校验播放地址的签名。具体语义见[主 README](../README.md#启动)。
 
 在后台线程进行代理启停。启动成功后才生成代理播放地址，并直接把返回值交给播放器。代理重启后用原始源地址重新生成地址。源地址和代理播放地址可能包含凭据，应避免写入日志。
+
+明确指定首尾的 Range 只回源所请求的区间或其中缺失的部分。开放区间和无 Range 的播放请求沿用单流读取，播放器断开时停止读取。播放器主动缓冲以及 HTTP/TCP 在途数据仍会产生流量。播放到末尾可以自然收齐整个文件。HLS 只读取播放器实际请求的列表、分片和密钥。 移动端仅提供按需缓存。播放器读取完整视频后，符合条件的缓存仍可发布为本地可播放文件。
 
 ## Android
 
@@ -56,8 +58,6 @@ client.close()
 
 SDK 通过显式 Intent 和 `BIND_AUTO_CREATE` 绑定 App 私有的 `:rsproxycache` 进程。Service 在工作线程从本进程的 Application 读取配置。首次取址时启动 Rust 代理，后续签发地址时核对配置，配置变更会拒绝签发。各播放器只传源地址。账号或白名单变更时，释放所有旧连接，再用新配置绑定；固定请求头和账号状态需要能在 Service 进程内读取。签名地址经 Binder 返回，视频数据通过回环 HTTP 读取。播放器释放自己的绑定后，其余进程仍能播放。最后一个绑定释放或其进程退出时，Service 关闭代理并中断在途读取，已提交的区间留在磁盘。宿主需在重新连接回调中从原始源地址取址，旧 URL 随代理实例失效。完整代码见 [示例播放器](android/app/src/main/java/cn/gavinliu/rpcacceptance/SampleActivity.java)。
 
-明确指定首尾的 Range 只回源所请求的区间或其中缺失的部分。开放区间和无 Range 的播放请求沿用单流读取，播放器断开时停止读取。播放器主动缓冲以及 HTTP/TCP 在途数据仍会产生流量。播放到末尾可以自然收齐整个文件。HLS 只读取播放器实际请求的列表、分片和密钥。
-
 Media3 播放 HLS 需要加入与播放器版本一致的 `media3-exoplayer-hls`。如果源地址没有 `.m3u8` 后缀，使用 `MediaItem.Builder().setUri(address).setMimeType(MimeTypes.APPLICATION_M3U8)` 传给播放器。HLS 的子列表、分片和密钥如果来自其他域名，也需在启动时配置其源站白名单。
 
 在协程以外使用时，可在工作线程直接调用 `client.playbackUrl(sourceUrl)`。服务启动或签发地址失败时该方法抛出异常，HTTP 播放错误由播放器报告。
@@ -79,7 +79,7 @@ sh sdk/ios/build.sh
 sh sdk/ios/verify-link.sh
 ```
 
-将 `target/sdk/RsProxyCache.xcframework` 链接到 Swift 工程。最低版本为 iOS 15，支持 arm64 真机与 arm64、x86_64 模拟器。它是静态 XCFramework，在 Xcode 中选择 **Do Not Embed**。链接检查覆盖三个架构及播放和离线缓存接口。
+将 `target/sdk/RsProxyCache.xcframework` 链接到 Swift 工程。最低版本为 iOS 15，支持 arm64 真机与 arm64、x86_64 模拟器。它是静态 XCFramework，在 Xcode 中选择 **Do Not Embed**。链接检查覆盖三个架构及移动端播放接口。
 
 ```swift
 import Foundation
@@ -129,7 +129,7 @@ AVPlayer 可直接播放 HLS；源地址没有 `.m3u8` 后缀时由代理按源�
 
 ## 固定回源请求头
 
-源站要求 `Referer`、`User-Agent`、`Cookie` 或 `Authorization` 等固定请求头时，可在启动时把它们绑定到显式的 HTTPS 源站（`https://主机` 或 `https://主机:端口`）。每次请求和每一跳重定向都按 scheme、主机和端口重新匹配，只有精确命中的 HTTPS 源站才附加对应请求头；明文 HTTP 和未绑定目标一律不附加。命中目标的播放、HLS 播放列表、分片、密钥、离线下载与缺口补齐携带同一组值，语义与独立服务的 `RPC_ORIGIN_HEADERS` 一致。
+源站要求 `Referer`、`User-Agent`、`Cookie` 或 `Authorization` 等固定请求头时，可在启动时把它们绑定到显式的 HTTPS 源站（`https://主机` 或 `https://主机:端口`）。每次请求和每一跳重定向都按 scheme、主机和端口重新匹配，只有精确命中的 HTTPS 源站才附加对应请求头；明文 HTTP 和未绑定目标一律不附加。命中目标的播放、HLS 播放列表、分片、密钥与缺口补齐携带同一组值，语义与独立服务的 `RPC_ORIGIN_HEADERS` 一致。
 
 - Android：`ProxyCacheConfig(cacheDirectory, capacityBytes, originHosts, originHeaders, cacheScope)`，`originHeaders` 为 `Map<String, Map<String, String>>`（源站 → 请求头）；三参数构造函数使用空的回源请求头。
 - HarmonyOS：`ProxyCache.start(cacheDirectory, capacityBytes, originHosts, originHeaders?, cacheScope?)`，`originHeaders` 为 `Record<string, Record<string, string>>`。
@@ -140,23 +140,3 @@ AVPlayer 可直接播放 HLS；源地址没有 `.m3u8` 后缀时由代理按源�
 `capacityBytes` 按当前作用域的命名空间计算，不是整个缓存根目录的总上限：每个作用域（含空作用域的根目录）各有独立配额和 LRU，多个作用域并存时磁盘总占用可达各配额之和。
 
 请求头的值按凭据处理，避免写入日志。代理管理的请求头不可覆盖：`Host`、`Range`、`Accept-Encoding`、条件请求头（`If-*`）以及 `Connection`、`Content-Length`、`Transfer-Encoding` 等逐跳头，配置它们时启动失败。
-
-## 离线缓存
-
-Android SDK 只提供按需播放缓存。以下接口用于其他平台的显式整片下载。
-
-| 操作 | HarmonyOS | iOS | 独立服务 |
-| --- | --- | --- | --- |
-| 开始 | `ProxyCache.startDownload(source, bandwidth)` | `rpc_download_start(source, bandwidth)` | `POST /rpc/v1/offline/{完整源地址}` |
-| 查询 | `ProxyCache.downloadProgress(source)` | `rpc_download_progress(source)` | `GET /rpc/v1/offline/{完整源地址}` |
-| 取消 | `ProxyCache.cancelDownload(source)` | `rpc_download_cancel(source)` | `DELETE /rpc/v1/offline/{完整源地址}` |
-
-使用 HLS 主播放列表的 `BANDWIDTH` 指定清晰度。SDK 传 0 或 HTTP 请求省略 `X-RPC-Bandwidth` 时，优先选择最近播放的版本，首次选择带宽最低的版本。同一任务的并发请求共享进度。不同清晰度的请求在当前任务运行时收到 HTTP 409 或 SDK 返回的 `conflict: true`。
-
-状态 JSON 包含 `state`、`processed_bytes` 和 `bandwidth`。处理字节数包括本地复用的数据。`state` 可为 `running`、`completed`、`cancelled`、`unsupported`、`insufficient_capacity` 或 `failed`。取消是异步的，可以继续查询直到任务结束。查询不存在的任务时，HTTP 返回 404，SDK 返回空值。iOS 调用方用 `rpc_free_string` 释放返回的 JSON 字符串。
-
-只有缓存配额无法满足时才返回 `insufficient_capacity`。失败时可检查 `error_code`。磁盘写满为 `disk_full`，缓存写入或发布失败分别为 `cache_write_failed` 和 `publish_failed`。回源响应错误、超时和读取响应体失败分别为 `origin_response`、`origin_timeout` 和 `origin_body_failed`。若 DNS 解析结果全部被回源地址规则拒绝，则为 `origin_address_denied`。其他失败为 `download_failed`。
-
-默认同时运行两个离线任务，另有 16 个等待名额。排队期间状态仍为 `running`，`queued` 为 `true`，可以取消。队列满时，HTTP 返回 429，SDK 返回 `state: "failed"` 和 `error_code: "queue_full"`，释放名额后可重试。独立服务可用 `RPC_DOWNLOAD_PARALLELISM` 和 `RPC_DOWNLOAD_QUEUE_CAPACITY` 调整这两个上限。
-
-任务随代理进程结束，重新发起时复用有效数据。已发布的 MP4 和明文 HLS 优先按源地址的 `host/path` 保存在缓存根目录中，仍参与容量淘汰。需要长期保存时可复制媒体文件，复制 HLS 时需保留播放列表和资源之间的相对位置。

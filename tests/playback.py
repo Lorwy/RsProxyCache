@@ -160,13 +160,13 @@ class PlaybackTests(unittest.TestCase):
         self.addCleanup(self.stop)
 
     def start(self, capacity=1024, private=True, log_level="info", parallelism=2, queue_capacity=16,
-              origin_headers=None, scope=None):
+              origin_headers=None, scope=None, origin_hosts="127.0.0.1"):
         self.proxy_log = Path(self.root) / "proxy.log"
         with self.proxy_log.open("wb") as log:
             self.proxy = subprocess.Popen(
                 [BINARY],
                 env={**os.environ, "RPC_LISTEN": "127.0.0.1:0",
-                     "RPC_ORIGIN_HOSTS": "127.0.0.1",
+                     "RPC_ORIGIN_HOSTS": origin_hosts,
                      "RPC_ALLOW_PRIVATE_ORIGINS": str(private).lower(),
                      "RPC_CACHE_DIR": str(self.cache), "RPC_CACHE_BYTES": str(capacity),
                      "RPC_LOG_LEVEL": log_level,
@@ -1621,6 +1621,34 @@ unsized.ts
         self.assertEqual(self.get("0-9", path="/denied-redirect")[0], 502)
         self.assertEqual([item[1] for item in self.origin.requests],
                          ["/redirect", SIGNED_PATH, "/denied-redirect"])
+
+    def test_wildcard_host_rules_do_not_match_ip_hosts(self):
+        self.start(origin_hosts="*.example.test")
+        # The entry host fails validation before any origin request.
+        self.assertEqual(self.get("0-9")[0], 400)
+        self.assertEqual(self.origin.requests, [])
+
+    def test_star_blocks_private_addresses_and_rejects_private_combination(self):
+        self.start(origin_hosts="*", private=False)
+        self.assertEqual(self.get("0-9")[0], 502)
+        self.assertEqual(self.origin.requests, [])
+        self.stop()
+        # Standalone startup refuses `*` together with private origins,
+        # before any network request: a limited private authorization must
+        # not widen to every network destination.
+        self.start_error({"RPC_ORIGIN_HOSTS": "*"}, "cannot be combined")
+
+    def test_invalid_host_rules_fail_startup(self):
+        for hosts, message in (
+            ("*,127.0.0.1", "must be the only host rule"),
+            ("a*.example.test", "invalid host rule"),
+            ("*.", "invalid wildcard host rule"),
+            ("*.*.com", "invalid wildcard host rule"),
+            ("", "must contain at least one host"),
+            # start_error defaults RPC_ALLOW_PRIVATE_ORIGINS=true.
+            ("*", "cannot be combined"),
+        ):
+            self.start_error({"RPC_ORIGIN_HOSTS": hosts}, message)
 
     @unittest.skipUnless(FFMPEG, "requires FFmpeg")
     def test_ffmpeg_decodes_and_seeks_a_real_mp4(self):

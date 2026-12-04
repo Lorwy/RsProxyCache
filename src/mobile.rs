@@ -1,5 +1,4 @@
 use std::{
-    collections::HashSet,
     net::Ipv4Addr,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -23,12 +22,7 @@ struct Instance {
 fn start(dir: PathBuf, capacity: u64, hosts: &str, headers: &str, scope: &str) -> Result<()> {
     let mut instance = INSTANCE.lock().unwrap();
     ensure!(instance.is_none(), "proxy is already started");
-    let hosts: HashSet<_> = hosts
-        .split(',')
-        .map(str::trim)
-        .filter(|host| !host.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
+    let hosts = Origin::parse_hosts(hosts).context("invalid source hosts")?;
     ensure!(!hosts.is_empty(), "source hosts are required");
     ensure!(dir.is_absolute(), "cache path must be absolute");
     let bindings = if headers.trim().is_empty() {
