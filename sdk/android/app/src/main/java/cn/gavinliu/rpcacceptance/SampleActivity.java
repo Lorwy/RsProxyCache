@@ -18,8 +18,7 @@ import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.ui.PlayerView;
-import cn.gavinliu.rsproxycache.ProxyCache;
-import java.io.File;
+import cn.gavinliu.rsproxycache.ProxyCacheClient;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.Locale;
@@ -37,7 +36,7 @@ public final class SampleActivity extends Activity {
     private Button play;
     private TextView status;
     private boolean started;
-    private boolean proxyStarted; // Accessed on PROXY.
+    private ProxyCacheClient client;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -124,30 +123,48 @@ public final class SampleActivity extends Activity {
         String path = uri.getPath();
         boolean hls = forceHls.isChecked()
                 || (path != null && path.toLowerCase(Locale.ROOT).endsWith(".m3u8"));
-        File cache = new File(getCacheDir(), CACHE_DIRECTORY);
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(
                 sourceInput.getWindowToken(), 0);
         player.stop();
         play.setEnabled(false);
         status.setText("Starting proxy…");
+        if (client != null) client.close();
+        client = null;
         PROXY.execute(() -> {
             try {
-                closeProxy();
-                ProxyCache.start(cache, 64L * 1024 * 1024, new ArrayList<>(hosts));
-                proxyStarted = true;
-                String address = ProxyCache.playbackUrl(source);
+                SampleApplication.configure(this, CACHE_DIRECTORY, new ArrayList<>(hosts));
                 runOnUiThread(() -> {
                     if (isDestroyed()) return;
+                    client = new ProxyCacheClient(this, () ->
+                            resolve(client, source, hls, player.getCurrentPosition()));
+                    resolve(client, source, hls, 0);
+                });
+            } catch (java.io.IOException error) {
+                runOnUiThread(() -> {
+                    if (isDestroyed()) return;
+                    play.setEnabled(true);
+                    status.setText("Could not save proxy configuration.");
+                });
+            }
+        });
+    }
+
+    private void resolve(ProxyCacheClient session, String source, boolean hls, long position) {
+        PROXY.execute(() -> {
+            try {
+                String address = session.playbackUrl(source);
+                runOnUiThread(() -> {
+                    if (client != session || isDestroyed()) return;
                     MediaItem.Builder item = new MediaItem.Builder().setUri(address);
                     if (hls) item.setMimeType(MimeTypes.APPLICATION_M3U8);
-                    player.setMediaItem(item.build());
+                    player.setMediaItem(item.build(), position);
                     player.prepare();
                     play.setEnabled(true);
                     player.setPlayWhenReady(started);
                 });
-            } catch (RuntimeException | LinkageError error) {
+            } catch (RuntimeException error) {
                 runOnUiThread(() -> {
-                    if (isDestroyed()) return;
+                    if (client != session || isDestroyed()) return;
                     play.setEnabled(true);
                     status.setText("Could not start playback. Check the URL and origin hosts.");
                 });
@@ -168,17 +185,11 @@ public final class SampleActivity extends Activity {
         super.onStop();
     }
 
-    private void closeProxy() {
-        if (proxyStarted) {
-            ProxyCache.close();
-            proxyStarted = false;
-        }
-    }
-
     @Override
     protected void onDestroy() {
         player.release();
-        PROXY.execute(this::closeProxy);
+        if (client != null) client.close();
+        client = null;
         super.onDestroy();
     }
 }

@@ -36,7 +36,7 @@ static jstring java_string(JNIEnv *env, char *value) {
     return result;
 }
 
-JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_ProxyCache_nativeStart(
+JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativeStart(
         JNIEnv *env, jclass type, jbyteArray directory, jlong capacity, jbyteArray hosts,
         jbyteArray headers, jbyteArray scope) {
     jbyte *path = (*env)->GetByteArrayElements(env, directory, NULL);
@@ -56,7 +56,7 @@ JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_ProxyCache_nativeStart(
     return java_string(env, error);
 }
 
-JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_ProxyCache_nativePlaybackUrl(
+JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativePlaybackUrl(
         JNIEnv *env, jclass type, jbyteArray source) {
     jbyte *bytes = (*env)->GetByteArrayElements(env, source, NULL);
     if (!bytes) return NULL;
@@ -65,11 +65,11 @@ JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_ProxyCache_nativePlaybac
     return java_string(env, url);
 }
 
-JNIEXPORT void JNICALL Java_cn_gavinliu_rsproxycache_ProxyCache_close(JNIEnv *env, jclass type) {
+JNIEXPORT void JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_close(JNIEnv *env, jclass type) {
     rpc_close();
 }
 
-JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_ProxyCache_nativeDownloadStart(
+JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativeDownloadStart(
         JNIEnv *env, jclass type, jbyteArray source, jlong bandwidth) {
     jbyte *bytes = (*env)->GetByteArrayElements(env, source, NULL);
     if (!bytes) return NULL;
@@ -86,12 +86,12 @@ static jstring download_task(JNIEnv *env, jbyteArray source, char *(*operation)(
     return java_string(env, result);
 }
 
-JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_ProxyCache_nativeDownloadProgress(
+JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativeDownloadProgress(
         JNIEnv *env, jclass type, jbyteArray source) {
     return download_task(env, source, rpc_download_progress);
 }
 
-JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_ProxyCache_nativeDownloadCancel(
+JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativeDownloadCancel(
         JNIEnv *env, jclass type, jbyteArray source) {
     return download_task(env, source, rpc_download_cancel);
 }

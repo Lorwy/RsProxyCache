@@ -1,5 +1,7 @@
 # 在 Android 和 iOS App 内运行代理
 
+Android 的实例归属和启停方式见 [ADR 0010](0010-android-bound-cache-service.md)。
+
 移动端采用内嵌代理，代理在宿主 App 内运行，视频字节缓存在设备上。Android 和 iOS 首版仅支持通过 HTTP Range 读取的单文件 MP4。
 
 宿主 App 将源地址交给内嵌代理，再将返回的回环代理播放地址交给播放器。播放器通过 HTTP Range 读取视频，同一 App 进程内的播放器共享一个由宿主按需启动和关闭的代理实例。关闭单个播放器时，其余播放器的请求可以继续。

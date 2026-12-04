@@ -86,6 +86,8 @@ class Origin(http.server.BaseHTTPRequestHandler):
             status = 206
 
         self.send_response(status)
+        if self.command == "HEAD":
+            self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Type", content_type)
         if self.path not in state.unsized:
             self.send_header("Content-Length", str(end - start))
@@ -212,6 +214,18 @@ class PlaybackTests(unittest.TestCase):
     def transfers(self):
         with self.origin.transfer_lock:
             return self.origin.transfers.copy()
+
+    def test_open_playback_on_origin_rejecting_finite_windows(self):
+        self.start()
+        self.origin.data = bytes(range(256)) * 4096
+        for spec, start, status in [(None, 0, 200), ("4096-", 4096, 206)]:
+            path = f"/open-{start}.mp4"
+            self.origin.fail_range = f"bytes={start}-{start + 262143}"
+            self.origin.requests.clear()
+            actual, _, body = self.get(spec, path)
+            self.assertEqual(actual, status)
+            self.assertEqual(body, self.origin.data[start:])
+            self.assertEqual(self.origin.requests, [("GET", path, f"bytes={start}-")])
 
     def test_mp4_published_at_source_path_only_after_both_ranges(self):
         self.start()

@@ -19,17 +19,13 @@ import androidx.media3.common.Tracks;
 import androidx.media3.exoplayer.util.EventLogger;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.ui.PlayerView;
-import cn.gavinliu.rsproxycache.ProxyCache;
-import java.io.File;
-import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
+import cn.gavinliu.rsproxycache.ProxyCacheClient;
 import java.util.Collections;
-import org.json.JSONObject;
 
 public final class PlaybackActivity extends Activity {
     private static final String TAG = "RpcAcceptance";
     private ExoPlayer player;
+    private ProxyCacheClient client;
     private boolean seekRequested;
     private boolean firstFrameRendered;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -42,21 +38,16 @@ public final class PlaybackActivity extends Activity {
         setContentView(view);
         String source = getIntent().getStringExtra("source");
         if (source == null) throw new IllegalArgumentException("Provide the source intent extra");
+        String cacheRun = getIntent().getStringExtra("cacheRun");
+        if (cacheRun != null && !cacheRun.matches("[A-Za-z0-9_-]+")) {
+            throw new IllegalArgumentException("Invalid cache run name");
+        }
+        client = new ProxyCacheClient(this, null);
         new Thread(() -> {
             try {
-                String cacheRun = getIntent().getStringExtra("cacheRun");
-                if (cacheRun != null && !cacheRun.matches("[A-Za-z0-9_-]+")) {
-                    throw new IllegalArgumentException("Invalid cache run name");
-                }
-                File cache = new File(getCacheDir(), cacheRun == null ? "video" : "video-" + cacheRun);
-                ProxyCache.start(cache, 64L * 1024 * 1024,
+                SampleApplication.configure(this, cacheRun == null ? "video" : "video-" + cacheRun,
                         Collections.singletonList(Uri.parse(source).getHost()));
-                String url = ProxyCache.playbackUrl(source);
-                if (getIntent().getBooleanExtra("downloadCycle", false)) {
-                    downloadCycle(source, cache, getIntent().getLongExtra("cancelAfterBytes", 1_200_000));
-                    return;
-                }
-                if (getIntent().getBooleanExtra("warm", false)) warmCache(url);
+                String url = client.playbackUrl(source);
                 runOnUiThread(() -> {
                     if (!isDestroyed()) play(view, url);
                 });
@@ -64,85 +55,6 @@ public final class PlaybackActivity extends Activity {
                 Log.e(TAG, "Acceptance failed", error);
             }
         }).start();
-    }
-
-    private void downloadCycle(String source, File cache, long cancelAfter) throws Exception {
-        long initialBytes = cacheFileBytes(cache);
-        Log.i(TAG, "Offline task started " + ProxyCache.startDownload(source, 0));
-        long deadline = android.os.SystemClock.elapsedRealtime() + 180_000;
-        while (true) {
-            JSONObject progress = readProgress(source, deadline);
-            if (!"running".equals(progress.getString("state"))) {
-                throw new IllegalStateException("Download ended before cancellation " + progress);
-            }
-            if (progress.getLong("processed_bytes") >= cancelAfter) {
-                ProxyCache.cancelDownload(source);
-                break;
-            }
-            Thread.sleep(10);
-        }
-        JSONObject cancelled = awaitDownloadEnd(source, deadline);
-        if (!"cancelled".equals(cancelled.getString("state"))) {
-            throw new IllegalStateException("Expected cancellation " + cancelled);
-        }
-        long retained = cacheFileBytes(cache) - initialBytes;
-        if (retained <= 0) throw new IllegalStateException("Cancellation retained no new media");
-        Log.i(TAG, "Offline task cancelled " + cancelled + ", retained media bytes " + retained);
-        Log.i(TAG, "Offline task restarted " + ProxyCache.startDownload(source, 0));
-        JSONObject completed = awaitDownloadEnd(source, android.os.SystemClock.elapsedRealtime() + 180_000);
-        if (!"completed".equals(completed.getString("state"))) {
-            throw new IllegalStateException("Expected completion " + completed);
-        }
-        Log.i(TAG, "Offline task completed " + completed);
-    }
-
-    private static JSONObject readProgress(String source, long deadline) throws Exception {
-        if (android.os.SystemClock.elapsedRealtime() >= deadline) {
-            throw new IllegalStateException("Offline download timed out");
-        }
-        return new JSONObject(ProxyCache.downloadProgress(source));
-    }
-
-    private static JSONObject awaitDownloadEnd(String source, long deadline) throws Exception {
-        while (true) {
-            JSONObject progress = readProgress(source, deadline);
-            if (!"running".equals(progress.getString("state"))) return progress;
-            Thread.sleep(50);
-        }
-    }
-
-    private static long cacheFileBytes(File file) {
-        if (file.isFile()) {
-            String name = file.getName();
-            return name.endsWith(".json") || name.startsWith(".") ? 0 : file.length();
-        }
-        File[] children = file.listFiles();
-        long total = 0;
-        if (children != null) {
-            for (File child : children) total += cacheFileBytes(child);
-        }
-        return total;
-    }
-
-    private void warmCache(String url) throws Exception {
-        HttpURLConnection request = (HttpURLConnection) new URL(url).openConnection();
-        request.setConnectTimeout(10_000);
-        request.setReadTimeout(30_000);
-        request.setRequestProperty("Range", "bytes=0-");
-        try {
-            if (request.getResponseCode() != 206) {
-                throw new IllegalStateException("The test source must support byte ranges");
-            }
-            long total = 0;
-            try (InputStream input = request.getInputStream()) {
-                byte[] buffer = new byte[64 * 1024];
-                int read;
-                while ((read = input.read(buffer)) != -1) total += read;
-            }
-            Log.i(TAG, "Read " + total + " bytes through the proxy");
-        } finally {
-            request.disconnect();
-        }
     }
 
     private void play(PlayerView view, String url) {
@@ -261,7 +173,7 @@ public final class PlaybackActivity extends Activity {
         handler.removeCallbacksAndMessages(null);
         if (player != null) player.release();
         player = null;
-        new Thread(ProxyCache::close).start();
+        client.close();
         super.onDestroy();
     }
 }
