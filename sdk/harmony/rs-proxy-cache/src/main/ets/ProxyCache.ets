@@ -56,6 +56,11 @@ export class ProxyCache {
     return url;
   }
 
+  /** Queries the published cache for a source URL. Call off the UI thread. */
+  static cacheStatus(source: string): string | null {
+    return rpc.cacheStatus(source);
+  }
+
   static close(): void {
     rpc.close();
   }

@@ -10,6 +10,13 @@ struct InputTests {
             _ = try PlaybackInput(source: "file:///tmp/video.mp4", additionalHosts: "")
             fatalError("file URL must be rejected")
         } catch PlaybackInput.Error.invalidURL { }
+        for source in ["https://media.example.com/a b.mp4", "https://media.example.com/a\\b.mp4",
+                       "https://media.example.com/é.mp4"] {
+            do {
+                _ = try PlaybackInput(source: source, additionalHosts: "")
+                fatalError("Unexpected unencoded source: \(source)")
+            } catch PlaybackInput.Error.invalidURL { }
+        }
         do {
             _ = try PlaybackInput(source: "https://media.example.com/v.mp4", additionalHosts: "https://cdn.example.com")
             fatalError("additional host must not be a URL")

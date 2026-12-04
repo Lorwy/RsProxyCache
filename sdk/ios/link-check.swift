@@ -16,6 +16,9 @@ if let error = rpc_start("/tmp/rpc", 1024, "example.com",
 if let address = rpc_playback_url("https://example.com/video.mp4") {
     rpc_free_string(address)
 }
+if let status = rpc_cache_status("https://example.com/video.mp4") {
+    rpc_free_string(status)
+}
 if let task = rpc_download_start("https://example.com/video.mp4", 0) {
     rpc_free_string(task)
 }

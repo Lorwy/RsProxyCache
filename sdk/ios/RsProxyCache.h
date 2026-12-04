@@ -17,6 +17,9 @@ char * _Nullable rpc_start(const char * _Nonnull directory, uint64_t capacity,
                            const char * _Nullable cache_scope);
 /* NULL means the proxy is unavailable or the source is invalid or disallowed. */
 char * _Nullable rpc_playback_url(const char * _Nonnull source);
+/* Returns {"complete":true/false}, or NULL if the status is unavailable.
+ * Query using the original source URL. Free the result with rpc_free_string. */
+char * _Nullable rpc_cache_status(const char * _Nonnull source);
 /* Download calls return JSON owned by the caller. Free it with rpc_free_string. */
 /* Pass zero bandwidth to select the default HLS variant. */
 char * _Nullable rpc_download_start(const char * _Nonnull source, uint64_t bandwidth);

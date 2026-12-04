@@ -7,10 +7,21 @@ use url::Url;
 pub(crate) const MAX_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REWRITTEN_BYTES: usize = MAX_PLAYLIST_BYTES * 2;
 
+#[derive(Debug)]
+pub(crate) struct RewrittenPlaylistTooLarge;
+
+impl std::fmt::Display for RewrittenPlaylistTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("rewritten HLS playlist too large")
+    }
+}
+
+impl std::error::Error for RewrittenPlaylistTooLarge {}
+
 fn append_rewritten(output: &mut String, text: &str) -> Result<()> {
     ensure!(
         text.len() <= MAX_REWRITTEN_BYTES - output.len(),
-        "rewritten HLS playlist too large"
+        RewrittenPlaylistTooLarge
     );
     output.push_str(text);
     Ok(())

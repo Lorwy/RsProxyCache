@@ -194,6 +194,56 @@ async fn denied_redirect_reports_error_before_request_finished() {
 }
 
 #[tokio::test]
+async fn untagged_hls_child_does_not_create_a_playback_entry() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/child.m3u8", upstream.local_addr().unwrap());
+    let origin = tokio::spawn(async move {
+        let (mut socket, _) = upstream.accept().await.unwrap();
+        read_headers(&mut socket).await;
+        let playlist = "#EXTM3U\n#EXTINF:1,\nsegment.ts\n#EXT-X-ENDLIST\n";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{playlist}",
+            playlist.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    });
+    let (_dir, address, mut events, server) = start_proxy().await;
+    let mut socket = request(address, &format!("hls/playlist/{source}")).await;
+    let response = read_response(&mut socket).await;
+    let started = next_event(&mut events, "request_started").await;
+    assert_eq!(started.source_url, None);
+    let segment = response.lines().find(|line| line.starts_with("/rpc/v1/hls/media/")).unwrap();
+    assert!(segment.starts_with("/rpc/v1/hls/media/http://"), "{segment}");
+    origin.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn hls_reference_outside_allowlist_reports_non_retryable_denial() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/video.m3u8", upstream.local_addr().unwrap());
+    let origin = tokio::spawn(async move {
+        let (mut socket, _) = upstream.accept().await.unwrap();
+        read_headers(&mut socket).await;
+        let playlist = "#EXTM3U\n#EXTINF:1,\nhttps://denied.invalid/seg.ts\n#EXT-X-ENDLIST\n";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{playlist}",
+            playlist.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    });
+    let (_dir, address, mut events, server) = start_proxy().await;
+    let mut socket = request(address, &source).await;
+    assert!(read_response(&mut socket).await.starts_with("HTTP/1.1 502"));
+    let error = next_event(&mut events, "error").await;
+    assert_eq!(error.payload["code"], "origin_host_denied");
+    assert_eq!(error.payload["stage"], "validate");
+    assert_eq!(error.payload["retryable"], false);
+    origin.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn reports_partial_bytes_during_stalled_origin_then_client_cancellation() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let source = format!("http://{}/video.mp4", upstream.local_addr().unwrap());

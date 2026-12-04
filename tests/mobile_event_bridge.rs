@@ -20,6 +20,7 @@ unsafe extern "C" {
     ) -> *mut c_char;
     fn rpc_close();
     fn rpc_playback_url(source: *const c_char) -> *mut c_char;
+    fn rpc_cache_status(source: *const c_char) -> *mut c_char;
     fn rpc_free_string(value: *mut c_char);
 }
 
@@ -81,10 +82,16 @@ fn native_listener_lives_across_close_and_clear_drains_only_the_inflight_callbac
             ptr::null(),
         );
         assert!(error.is_null());
+        let cache_status = rpc_cache_status(source.as_ptr());
+        assert!(!cache_status.is_null());
+        assert_eq!(CStr::from_ptr(cache_status), c"{\"complete\":false}");
+        rpc_free_string(cache_status);
+        assert!(rpc_cache_status(c"https://disallowed.invalid/movie.mp4".as_ptr()).is_null());
         let url = rpc_playback_url(source.as_ptr());
         assert!(!url.is_null());
         rpc_free_string(url);
         rpc_close();
+        assert!(rpc_cache_status(source.as_ptr()).is_null());
         assert!(rpc_playback_url(source.as_ptr()).is_null());
         let (json, in_runtime) = events.recv_timeout(Duration::from_secs(2)).unwrap();
         let json: serde_json::Value = serde_json::from_str(&json).unwrap();

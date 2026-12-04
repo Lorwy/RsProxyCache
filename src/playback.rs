@@ -48,6 +48,12 @@ pub(crate) const PREFIX: &str = "/rpc/v1/";
 #[derive(Clone)]
 pub(crate) struct OfflineFetch;
 
+#[derive(Clone, Copy)]
+enum PlaylistEntry<'a> {
+    Root(&'a str),
+    Child(Option<&'a str>),
+}
+
 pub struct Playback {
     pub(crate) downloads: crate::offline::Downloads,
     recent_variants: Mutex<HashMap<String, String>>,
@@ -228,7 +234,8 @@ impl Playback {
                         .map(|range| range.upstream());
                     let entry = match entry {
                         Some(id) => self.hls_entries.lock().unwrap().lookup(id),
-                        None => url.clone(),
+                        None if resource.is_none() => url.clone(),
+                        None => None,
                     };
                     RequestEvents::new(
                         &self.events,
@@ -278,6 +285,10 @@ impl Playback {
             return self.download_request(&request, source);
         }
         let (resource, entry, source) = hls::playback_route(source);
+        let entry = match resource {
+            None => PlaylistEntry::Root(source),
+            Some(_) => PlaylistEntry::Child(entry),
+        };
         let uri = match self.origin.validate(source) {
             Ok(uri) => uri,
             Err(error) => {
@@ -314,7 +325,7 @@ impl Playback {
             if !head {
                 events::record(|event| event.bytes(false, playlist.len()));
             }
-            return self.playlist_response(entry, source, &playlist, head);
+            return self.playlist_response(entry, &playlist, head);
         }
         if resource == Some(Resource::Playlist)
             || (resource.is_none() && hls::playlist_path(uri.path()))
@@ -526,7 +537,7 @@ impl Playback {
 
     async fn playlist(
         &self,
-        entry: Option<&str>,
+        entry: PlaylistEntry<'_>,
         source: &str,
         origin: Response<Incoming>,
         head: bool,
@@ -539,7 +550,7 @@ impl Playback {
         if !head {
             self.cache.observe_playlist(source, canonical.clone());
         }
-        self.playlist_response(entry, source, &canonical, head)
+        self.playlist_response(entry, &canonical, head)
     }
 
     pub(crate) async fn canonical_playlist(&self, origin: Response<Incoming>) -> Result<String> {
@@ -563,37 +574,51 @@ impl Playback {
         let body = collect_limited(origin, hls::MAX_PLAYLIST_BYTES).await?;
         hls::rewrite(std::str::from_utf8(&body)?, |_, reference| {
             let address = hls::resolve(&base, reference)?;
-            self.origin.validate(&address)?;
+            self.validate_playlist_source(&address)?;
             Ok(address)
+        })
+    }
+
+    fn validate_playlist_source(&self, source: &str) -> Result<()> {
+        self.origin.validate(source).map(|_| ()).inspect_err(|error| {
+            events::record(|event| event.note_failure(crate::origin::validation_failure(error)));
         })
     }
 
     fn playlist_response(
         &self,
-        entry: Option<&str>,
-        source: &str,
+        entry: PlaylistEntry<'_>,
         canonical: &str,
         head: bool,
     ) -> Result<Response<Body>> {
-        let entry = entry.map(str::to_owned).unwrap_or_else(|| {
-            let id = cache::key(source);
-            if let Some(root) = events::event_url(source) {
-                return self.hls_entries.lock().unwrap().remember(root, id);
-            }
-            id
-        });
-        let playlist = hls::rewrite(canonical, |resource, source| {
-            self.origin.validate(source)?;
-            let path = format!("hls/{}/entry-id/{entry}/{source}", resource.name());
-            let base = self.proxy_base.as_deref().unwrap_or("");
-            Ok(match &self.signing_key {
-                // Keep the OHOS absolute proxy base (the OHOS player mis-resolves
-                // relative URIs against a base that embeds the origin URL) AND the
-                // unified /rpc/v1/ prefix from the routing change.
-                Some(key) => format!("{base}{PREFIX}{}", crate::mobile::sign(key, &path)),
-                None => format!("{base}{PREFIX}{path}"),
+        let entry = match entry {
+            PlaylistEntry::Root(source) => events::event_url(source).map(|root| {
+                self.hls_entries.lock().unwrap().remember(root, cache::key(source))
+            }),
+            PlaylistEntry::Child(entry) => entry.map(str::to_owned),
+        };
+        let rewrite = |entry: Option<&str>| {
+            hls::rewrite(canonical, |resource, source| {
+                self.validate_playlist_source(source)?;
+                let kind = resource.name();
+                let path = match entry {
+                    Some(id) => format!("hls/{kind}/entry-id/{id}/{source}"),
+                    None => format!("hls/{kind}/{source}"),
+                };
+                // HarmonyOS needs an absolute proxy base for rewritten playback URLs.
+                let base = self.proxy_base.as_deref().unwrap_or("");
+                Ok(match &self.signing_key {
+                    Some(key) => format!("{base}{PREFIX}{}", crate::mobile::sign(key, &path)),
+                    None => format!("{base}{PREFIX}{path}"),
+                })
             })
-        })?;
+        };
+        let playlist = match rewrite(entry.as_deref()) {
+            Err(error) if entry.is_some() && error.is::<hls::RewrittenPlaylistTooLarge>() => {
+                rewrite(None)?
+            }
+            result => result?,
+        };
         Ok(Response::builder()
             .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
             .header(header::CONTENT_LENGTH, playlist.len())
@@ -1240,4 +1265,22 @@ pub(crate) fn full(bytes: Bytes) -> Body {
     Full::new(bytes)
         .map_err(|never| match never {})
         .boxed_unsync()
+}
+
+#[cfg(test)]
+#[test]
+fn large_signed_playlist_remains_playable_with_shorter_urls() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = Cache::open(root.path().to_owned(), 1024 * 1024, "").unwrap();
+    let origin = Origin::new(Origin::parse_hosts("media.example.com").unwrap(), false).unwrap();
+    let mut playback = Playback::new(cache, origin);
+    playback.signing_key = Some(
+        ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[1; 32]),
+    );
+    let _events = playback.subscribe_events();
+    let source = "https://media.example.com/main.m3u8";
+    let segment = "#EXTINF:1,\nhttps://media.example.com/segment.ts\n";
+    let manifest = format!("#EXTM3U\n{}#EXT-X-ENDLIST\n", segment.repeat(50_000));
+    assert!(manifest.len() < hls::MAX_PLAYLIST_BYTES);
+    assert!(playback.playlist_response(PlaylistEntry::Root(source), &manifest, true).is_ok());
 }

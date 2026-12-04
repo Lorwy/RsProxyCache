@@ -209,6 +209,23 @@ mod ffi {
     }
 
     #[unsafe(no_mangle)]
+    unsafe extern "C" fn rpc_cache_status(source: *const c_char) -> *mut c_char {
+        let status = (|| {
+            let source = unsafe { input(source) }.ok()?;
+            let instance = INSTANCE.lock().unwrap();
+            let instance = instance.as_ref()?;
+            if instance.server.is_finished() {
+                return None;
+            }
+            instance.playback.origin.validate(source).ok()?;
+            instance.playback.cache.is_published(source)
+        })();
+        status
+            .map(|complete| output(serde_json::json!({"complete": complete}).to_string()))
+            .unwrap_or(ptr::null_mut())
+    }
+
+    #[unsafe(no_mangle)]
     unsafe extern "C" fn rpc_download_start(source: *const c_char, bandwidth: u64) -> *mut c_char {
         let result = (|| -> Result<String> {
             let source = unsafe { input(source)? };

@@ -7,6 +7,7 @@ export const close: () => void;
 export const enableAcceptanceLog: () => void;
 export const openEventReader: () => void;
 export const pollEventReader: () => string | null;
+export const cacheStatus: (source: string) => string | null;
 export const closeEventReader: () => void;
 export const setMetricsIntervalMs: (intervalMs: number) => string | null;
 export const assertEventReaderOwner: () => void;

@@ -9,6 +9,7 @@ extern char *rpc_start(const char *, uint64_t, const char *, const char *, const
 extern char *rpc_playback_url(const char *);
 extern char *rpc_download_start(const char *, uint64_t);
 extern char *rpc_download_progress(const char *);
+extern char *rpc_cache_status(const char *);
 extern char *rpc_download_cancel(const char *);
 extern void rpc_close(void);
 extern void rpc_free_string(char *);
@@ -116,6 +117,7 @@ static napi_value string_call(napi_env env, napi_callback_info info,
     napi_get_cb_info(env, info, &argc, args, NULL, NULL);
     char *source = argc == 1 ? utf8_arg(env, args[0]) : NULL;
     if (!source) {
+        if (operation == rpc_cache_status) return string_or_null(env, NULL);
         if (operation == rpc_playback_url) {
             // Rust emits the same validation event as for Android's invalid input.
             rpc_free_string(rpc_playback_url(NULL));
@@ -155,6 +157,10 @@ static napi_value download_start(napi_env env, napi_callback_info info) {
 
 static napi_value download_progress(napi_env env, napi_callback_info info) {
     return string_call(env, info, rpc_download_progress);
+}
+
+static napi_value cache_status(napi_env env, napi_callback_info info) {
+    return string_call(env, info, rpc_cache_status);
 }
 
 static napi_value download_cancel(napi_env env, napi_callback_info info) {
@@ -252,6 +258,7 @@ static napi_value init(napi_env env, napi_value exports) {
         {"setMetricsIntervalMs", NULL, set_metrics_interval, NULL, NULL, NULL, napi_default, NULL},
         {"openEventReader", NULL, open_event_reader, NULL, NULL, NULL, napi_default, bridge},
         {"pollEventReader", NULL, poll_event_reader, NULL, NULL, NULL, napi_default, bridge},
+        {"cacheStatus", NULL, cache_status, NULL, NULL, NULL, napi_default, NULL},
         {"closeEventReader", NULL, close_event_reader, NULL, NULL, NULL, napi_default, bridge},
         {"assertEventReaderOwner", NULL, assert_event_reader_owner, NULL, NULL, NULL, napi_default, bridge},
         {"start", NULL, start, NULL, NULL, NULL, napi_default, NULL},

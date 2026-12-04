@@ -7,7 +7,7 @@ struct PlaybackInput {
 
     init(source: String, additionalHosts: String) throws {
         let source = source.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URLComponents(string: source),
+        guard let url = URLComponents(string: source), url.string == source,
               let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
               let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
               url.fragment == nil else { throw Error.invalidURL }

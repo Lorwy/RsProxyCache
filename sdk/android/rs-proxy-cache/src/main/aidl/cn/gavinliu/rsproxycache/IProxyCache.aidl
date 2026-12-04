@@ -10,4 +10,6 @@ interface IProxyCache {
     @nullable String setMetricsIntervalMs(int intervalMs);
     @nullable String setEventListener(IProxyCacheEvents listener);
     @nullable String clearEventListener(IProxyCacheEvents listener);
+    @nullable String cacheStatus(@nullable String source);
+    oneway void acknowledgeEvent(IProxyCacheEvents listener, long deliveryId);
 }

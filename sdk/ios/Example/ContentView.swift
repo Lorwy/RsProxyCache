@@ -39,6 +39,7 @@ struct ContentView: View {
                         Spacer()
                         Button("Refresh") { proxy.refreshFiles() }
                     }
+                    Text(proxy.cacheStatus).font(.caption)
                     if proxy.cacheFiles.isEmpty { Text("No files found.").font(.caption) }
                     ForEach(proxy.cacheFiles, id: \.self) { file in
                         Text(file).font(.caption).textSelection(.enabled)
@@ -49,6 +50,14 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase != .active { proxy.player?.pause() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)
+            .receive(on: DispatchQueue.main)) { notice in
+            if let item = notice.object as? AVPlayerItem { proxy.playbackEnded(item) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)
+            .receive(on: DispatchQueue.main)) { notice in
+            if let item = notice.object as? AVPlayerItem { proxy.playbackEnded(item) }
         }
     }
 }

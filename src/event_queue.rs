@@ -191,7 +191,22 @@ impl RequestSlot {
     pub(crate) fn progress(&self, event: &Event) {
         if let Some(queue) = self.queue.upgrade() {
             let mut state = queue.state.lock().unwrap();
-            if state.progress < PROGRESS_CAPACITY {
+            let pending = if matches!(event.kind, "origin_bytes" | "local_bytes") {
+                state.events.iter().rposition(|(_, queued)| {
+                    queued.kind == event.kind && queued.request_id == event.request_id
+                })
+            } else {
+                None
+            };
+            if let Some(position) = pending {
+                let (_, previous) = &mut state.events[position];
+                let mut merged = event.clone();
+                let previous_delta = previous.payload["deltaBytes"].as_u64().unwrap();
+                let latest_delta = event.payload["deltaBytes"].as_u64().unwrap();
+                merged.payload["deltaBytes"] = previous_delta.saturating_add(latest_delta).into();
+                // Keep the latest sample without moving this request behind later arrivals.
+                *previous = merged;
+            } else if state.progress < PROGRESS_CAPACITY {
                 state.progress += 1;
                 state.events.push_back((false, event.clone()));
             } else {
@@ -223,5 +238,72 @@ impl Drop for RequestSlot {
         {
             queue.state.lock().unwrap().lifecycle -= REQUEST_SLOTS - 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample(kind: &'static str, total: u64) -> Event {
+        Event {
+            version: 1,
+            kind,
+            source_url: None,
+            url: None,
+            request_id: Some("1".into()),
+            timestamp_monotonic_ms: total,
+            payload: json!({"deltaBytes": 1, "totalBytes": total}),
+        }
+    }
+
+    #[test]
+    fn pending_byte_updates_coalesce_per_subscriber() {
+        let hub = Hub::default();
+        let mut slow = hub.subscribe();
+        let mut fast = hub.subscribe();
+        let mut slots = hub.start(sample("request_started", 0));
+        fast.try_recv().unwrap();
+        for total in 1..=300 {
+            for slot in &slots {
+                slot.progress(&sample("origin_bytes", total));
+            }
+            assert_eq!(fast.try_recv().unwrap().payload["deltaBytes"], 1);
+        }
+        for slot in &mut slots {
+            slot.progress(&sample("local_bytes", 1));
+            slot.finish(None, &sample("request_finished", 301));
+        }
+        assert_eq!(slow.try_recv().unwrap().kind, "request_started");
+        let origin = slow.try_recv().unwrap();
+        assert_eq!(origin.kind, "origin_bytes");
+        assert_eq!(origin.payload, json!({"deltaBytes": 300, "totalBytes": 300}));
+        assert_eq!(slow.try_recv().unwrap().kind, "local_bytes");
+        assert_eq!(slow.try_recv().unwrap().kind, "request_finished");
+        assert!(matches!(slow.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn merging_byte_updates_preserves_queue_position() {
+        let hub = Hub::default();
+        let mut receiver = hub.subscribe();
+        let first = hub.start(sample("request_started", 0));
+        let mut second_started = sample("request_started", 0);
+        second_started.request_id = Some("2".into());
+        let second = hub.start(second_started);
+        receiver.try_recv().unwrap();
+        receiver.try_recv().unwrap();
+
+        first[0].progress(&sample("origin_bytes", 1));
+        let mut other = sample("origin_bytes", 1);
+        other.request_id = Some("2".into());
+        second[0].progress(&other);
+        first[0].progress(&sample("origin_bytes", 2));
+
+        let merged = receiver.try_recv().unwrap();
+        assert_eq!(merged.request_id.as_deref(), Some("1"));
+        assert_eq!(merged.payload["totalBytes"], 2);
+        assert_eq!(receiver.try_recv().unwrap().request_id.as_deref(), Some("2"));
     }
 }

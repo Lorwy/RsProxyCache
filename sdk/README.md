@@ -22,18 +22,32 @@ Android 的监听器属于一个 `ProxyCacheClient` 绑定，由缓存进程采�
 | HarmonyOS | `ProxyCache.setEventListener(listener)` | `ProxyCache.clearEventListener(onCleared)` | 注册监听的 ArkTS 环境 |
 
 重复注册会报错。Android 的注册与注销同步生效：`setEventListener` 返回时订阅已就位，`clearEventListener` 返回时订阅已释放。
-Android 同一时间只有一个绑定持有订阅，其余注册请求报错；最后一个绑定解绑时缓存进程释放订阅，重新连接后由客户端自动恢复。
-注销会丢弃排队事件，在途回调结束后才通知完成。收到完成通知后可替换监听器。
+Android 同一时间只有一个绑定持有订阅，其余注册请求报错。清除监听或关闭持有者都会释放订阅，
+其他仍绑定的客户端可以接手。注销会拦截已排队的旧回调，已经开始的回调可以执行完毕。
+主线程调用 `close()` 会在后台释放监听。需要等到释放后再注册时，从工作线程调用 `close()`
+或 `clearEventListener()`。缓存进程重连后，客户端先尝试恢复订阅，再放行等待中的调用。
+若恢复失败，可用 `getEventSubscriptionError()` 获取原因，然后重新注册。
+iOS 和 HarmonyOS 注销会丢弃排队事件，在途回调结束后才通知完成。收到完成通知后可替换监听器。
 iOS 如需留存事件 JSON，应在回调返回前复制。宿主管理回调 context，在注销完成后释放。
 iOS 注册返回非空错误字符串时，用 `rpc_free_string` 释放。没有监听器时，iOS 的
 注销完成回调可能同步执行。各端均可从监听回调发起注销，无需同步等待完成。
 HarmonyOS 要求在注册监听器的 ArkTS 环境中调用注销。从其他 Worker 调用时会抛出异常，
 也不会调用完成回调。
-Android 与 HarmonyOS 通过桥接批量读取，每轮最多派发 32 条；空闲时每 25 ms 检查一次。
+Android 在回调返回并确认后发送下一条。HarmonyOS 每轮最多派发 32 条，两端空闲时每 25 ms 检查一次。
 
 队列为已接纳请求保留开始、错误和终态的空间。消费过慢时会收到 `event_gap`。
-`payload.skippedEvents` 是跳过的独立事件数量，`payload.skippedRequests` 是
+`payload.skippedEvents` 是跳过的独立事件数量，包含 Android 桥接转发失败的事件。`payload.skippedRequests` 是
 因队列容量不足而未接纳的新请求数量。
+
+监听回调应尽快返回，解析、日志和上报交给后台任务。Rust 队列合并同一 `requestId`、同一类型
+尚未派发的字节事件。进度取最新的 `totalBytes`，合并后的 `deltaBytes` 为这批更新的增量之和，
+`bytesPerSecond` 为最新采样速率。默认统计周期为 1000 ms。
+
+收到 `event_gap` 后，可在后台用当前关注的源地址补查已发布缓存。Android 调用
+`client.cacheStatus(source)`，HarmonyOS 调用 `ProxyCache.cacheStatus(source)`，
+iOS 调用 `rpc_cache_status(source)` 并用 `rpc_free_string` 释放结果。三端返回 JSON
+`{"complete": true}` 或 `{"complete": false}`，查询不可用、源地址无效或不在白名单时返回空值。
+HLS 的完成状态取决于本地已发布播放列表及它引用的资源。`request_finished` 的范围是一次代理请求。
 
 | 事件 `type` | `payload` 主要字段 |
 |---|---|

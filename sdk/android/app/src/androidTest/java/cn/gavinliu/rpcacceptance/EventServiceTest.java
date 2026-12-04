@@ -15,6 +15,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
 import org.junit.Before;
@@ -47,10 +51,12 @@ public class EventServiceTest {
     private JSONObject await(String type, long millis) throws Exception {
         long deadline = SystemClock.elapsedRealtime() + millis;
         while (SystemClock.elapsedRealtime() < deadline) {
-            for (JSONObject event : received) {
-                if (type.equals(event.optString("type"))) {
-                    assertEquals(1, event.getInt("version"));
-                    return event;
+            synchronized (received) {
+                for (JSONObject event : received) {
+                    if (type.equals(event.optString("type"))) {
+                        assertEquals(1, event.getInt("version"));
+                        return event;
+                    }
                 }
             }
             Thread.sleep(20);
@@ -60,7 +66,9 @@ public class EventServiceTest {
 
     private static String describe(List<JSONObject> events) {
         StringBuilder text = new StringBuilder();
-        for (JSONObject event : events) text.append(event.optString("type")).append(' ');
+        synchronized (events) {
+            for (JSONObject event : events) text.append(event.optString("type")).append(' ');
+        }
         return text.toString();
     }
 
@@ -148,6 +156,144 @@ public class EventServiceTest {
             assertNotNull("Expected the replacement client to receive events, saw " + describe(received),
                     await("request_started", 10000));
         }
+    }
+
+    @Test public void closingListenerOwnerAllowsAnAlreadyBoundClientToRegister() throws Exception {
+        try (ProxyCacheClient owner = new ProxyCacheClient(app);
+             ProxyCacheClient observer = new ProxyCacheClient(app)) {
+            owner.setEventListener(this::record);
+            observer.playbackUrl(source); // Ensure the service stays bound after owner closes.
+            owner.close();
+            observer.setEventListener(this::record);
+        }
+    }
+
+    @Test public void concurrentRegistrationSelectsExactlyOneOwner() throws Exception {
+        ExecutorService racers = Executors.newFixedThreadPool(2);
+        try (ProxyCacheClient first = new ProxyCacheClient(app);
+             ProxyCacheClient second = new ProxyCacheClient(app)) {
+            first.playbackUrl(source);
+            second.playbackUrl(source);
+            CountDownLatch start = new CountDownLatch(1);
+            Future<Boolean> a = racers.submit(() -> registerAfter(start, first));
+            Future<Boolean> b = racers.submit(() -> registerAfter(start, second));
+            start.countDown();
+            assertNotEquals(a.get(10, TimeUnit.SECONDS), b.get(10, TimeUnit.SECONDS));
+        } finally {
+            racers.shutdownNow();
+        }
+    }
+
+    private boolean registerAfter(CountDownLatch start, ProxyCacheClient client) throws Exception {
+        assertTrue(start.await(5, TimeUnit.SECONDS));
+        try {
+            client.setEventListener(this::record);
+            return true;
+        } catch (IllegalStateException duplicate) {
+            assertTrue(duplicate.toString(), duplicate.getMessage().contains("already registered"));
+            return false;
+        }
+    }
+
+    @Test public void malformedPlaybackSourcesReportValidationErrors() throws Exception {
+        try (ProxyCacheClient client = new ProxyCacheClient(app)) {
+            client.setEventListener(this::record);
+            for (String invalid : Arrays.asList(null, source + '\0' + "suffix")) {
+                received.clear();
+                try {
+                    client.playbackUrl(invalid);
+                    fail("Expected invalid source to be rejected");
+                } catch (IllegalArgumentException | NullPointerException expected) {
+                    // Listener still receives the structured error from Rust.
+                }
+                JSONObject error = await("error", 5000);
+                assertNotNull(error);
+                assertTrue(error.isNull("requestId"));
+                JSONObject payload = error.getJSONObject("payload");
+                assertEquals("playback_url", payload.getString("operation"));
+                assertEquals("invalid_source_url", payload.getString("code"));
+                assertTrue(payload.isNull("httpStatus"));
+            }
+        }
+    }
+
+    @Test public void clearingListenerDropsEventsQueuedBehindAnInflightCallback() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger callbacks = new AtomicInteger();
+        try (ProxyCacheClient client = new ProxyCacheClient(app)) {
+            client.setEventListener(event -> {
+                if (callbacks.incrementAndGet() != 1) return;
+                entered.countDown();
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            try {
+                readRange(client.playbackUrl(source));
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                // Queue more events while the first callback is in flight.
+                for (int i = 0; i < 3; i++) {
+                    try {
+                        client.playbackUrl("not-a-url");
+                        fail("Expected invalid source");
+                    } catch (IllegalArgumentException expected) {}
+                }
+                SystemClock.sleep(150);
+                client.clearEventListener();
+            } finally {
+                release.countDown();
+            }
+            assertFalse("Cleared bridge invoked its listener again",
+                    awaitAdditionalCallback(callbacks, 500));
+        }
+    }
+
+    @Test public void slowBinderListenerReceivesGapFromTheBoundedQueue() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger callbacks = new AtomicInteger();
+        try (ProxyCacheClient client = new ProxyCacheClient(app)) {
+            client.setEventListener(event -> {
+                if (callbacks.incrementAndGet() == 1) {
+                    entered.countDown();
+                    try {
+                        release.await(15, TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                record(event);
+            });
+            try {
+                emitInvalidSource(client);
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                for (int i = 0; i < 800; i++) emitInvalidSource(client);
+                assertEquals(1, callbacks.get());
+            } finally {
+                release.countDown();
+            }
+            JSONObject gap = await("event_gap", 5000);
+            assertNotNull("Expected a gap after filling the Rust event queue", gap);
+            assertTrue(gap.getJSONObject("payload").getLong("skippedEvents") > 0);
+        }
+    }
+
+    private static void emitInvalidSource(ProxyCacheClient client) {
+        try {
+            client.playbackUrl("bad" + '\0' + "source");
+            fail("Expected invalid source");
+        } catch (IllegalArgumentException expected) {}
+    }
+
+    private static boolean awaitAdditionalCallback(AtomicInteger callbacks, long millis) {
+        long deadline = SystemClock.elapsedRealtime() + millis;
+        while (SystemClock.elapsedRealtime() < deadline && callbacks.get() == 1) {
+            SystemClock.sleep(10);
+        }
+        return callbacks.get() != 1;
     }
 
     @Test public void restartedCacheProcessKeepsDeliveringEvents() throws Exception {
