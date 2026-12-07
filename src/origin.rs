@@ -114,6 +114,7 @@ pub struct RedirectAssetRule {
     entry_hosts: HostRules,
     target_hosts: HostRules,
     ignore_query: HashSet<String>,
+    fingerprint: String,
 }
 
 /// Origin host allowlist rules: exact hosts, leftmost-label wildcards
@@ -150,6 +151,16 @@ impl HostRules {
                 .suffixes
                 .iter()
                 .any(|suffix| host.ends_with(suffix.as_str()))
+    }
+    fn canonical_entries(&self) -> Vec<String> {
+        let mut items: Vec<String> = self
+            .exact
+            .iter()
+            .cloned()
+            .chain(self.suffixes.iter().map(|suffix| format!("*{suffix}")))
+            .collect();
+        items.sort_unstable();
+        items
     }
 }
 
@@ -335,18 +346,37 @@ impl Origin {
             let mut ignore_query = HashSet::with_capacity(item.ignore_query.len());
             for name in item.ignore_query {
                 ensure!(
-                    !name.is_empty(),
-                    "redirect asset rule ignoreQuery must not contain empty names"
+                    !name.is_empty() && !name.contains(['&', '=', '\0']),
+                    "redirect asset rule ignoreQuery contains invalid parameter name"
                 );
                 ignore_query.insert(name);
             }
+            let fingerprint =
+                Self::redirect_rule_fingerprint(&entry_hosts, &target_hosts, &ignore_query);
             rules.push(RedirectAssetRule {
                 entry_hosts,
                 target_hosts,
                 ignore_query,
+                fingerprint,
             });
         }
         Ok(rules)
+    }
+
+    fn redirect_rule_fingerprint(
+        entry_hosts: &HostRules,
+        target_hosts: &HostRules,
+        ignore_query: &HashSet<String>,
+    ) -> String {
+        let mut ignored: Vec<&str> = ignore_query.iter().map(String::as_str).collect();
+        ignored.sort_unstable();
+        let canonical = format!(
+            "redirect-rule-v1\0entry:{}\0target:{}\0ignore:{}",
+            entry_hosts.canonical_entries().join(","),
+            target_hosts.canonical_entries().join(","),
+            ignored.join("\x1f")
+        );
+        crate::cache::key(&canonical)
     }
 
     /// Enables explicit redirect asset normalization rules. Unmatched requests
@@ -369,25 +399,35 @@ impl Origin {
         let Ok(target_host) = host(final_uri).map(str::to_ascii_lowercase) else {
             return crate::cache::key(final_url);
         };
-        let Some((index, rule)) = self.redirect_assets.iter().enumerate().find(|(_, rule)| {
+        let Some(scheme) = final_uri.scheme_str() else {
+            return crate::cache::key(final_url);
+        };
+        let Some(rule) = self.redirect_assets.iter().find(|rule| {
             rule.entry_hosts.allows(entry_host) && rule.target_hosts.allows(&target_host)
         }) else {
             return crate::cache::key(final_url);
         };
-        let Ok(parsed) = url::Url::parse(final_url) else {
-            return crate::cache::key(final_url);
-        };
-        let mut query = url::form_urlencoded::Serializer::new(String::new());
-        for (name, value) in parsed.query_pairs() {
-            if !rule.ignore_query.contains(name.as_ref()) {
-                query.append_pair(&name, &value);
-            }
-        }
+        let port = final_uri
+            .port_u16()
+            .unwrap_or(if scheme == "https" { 443 } else { 80 });
+        // Preserve the exact wire path and raw non-ignored query segments from
+        // the validated URI without decoding or re-encoding.
+        let kept_query = final_uri
+            .query()
+            .map(|raw| {
+                raw.split('&')
+                    .filter(|segment| {
+                        let name = segment.split_once('=').map_or(*segment, |(key, _)| key);
+                        !rule.ignore_query.contains(name)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("&")
+            })
+            .unwrap_or_default();
         let canonical = format!(
-            "redirect-asset\0{index}\0{}\0{}\0{}",
-            parsed.scheme(),
-            parsed.path(),
-            query.finish()
+            "redirect-asset-v1\0{}\0{scheme}\0{port}\0{}\0{kept_query}",
+            rule.fingerprint,
+            final_uri.path(),
         );
         crate::cache::key(&canonical)
     }
@@ -1020,6 +1060,12 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            Origin::parse_redirect_asset_rules(
+                r#"[{"entryHosts":["entry.example"],"targetHosts":["*.cdn.example"],"ignoreQuery":["a=b"]}]"#
+            )
+            .is_err()
+        );
 
         let rules = Origin::parse_redirect_asset_rules(
             r#"[{"entryHosts":["entry.example"],"targetHosts":["*.cdn.example"],"ignoreQuery":["rkey"]}]"#,
@@ -1031,38 +1077,99 @@ mod tests {
 
         let node_a = "https://node-a.cdn.example:8889/entry.example/v.mp4?rkey=111";
         let node_b = "https://node-b.cdn.example:8889/entry.example/v.mp4?rkey=222";
+        let default_port = "https://node-a.cdn.example/entry.example/v.mp4?rkey=111";
+        let explicit_443 = "https://node-b.cdn.example:443/entry.example/v.mp4?rkey=222";
+        let other_port = "https://node-b.cdn.example:8443/entry.example/v.mp4?rkey=222";
         let diff_path = "https://node-b.cdn.example:8889/entry.example/other.mp4?rkey=222";
+        let encoded_path = "https://node-b.cdn.example:8889/entry.example%2Fv.mp4?rkey=222";
         let diff_query = "https://node-b.cdn.example:8889/entry.example/v.mp4?v=2&rkey=222";
+        let raw_q_encoded = "https://node-a.cdn.example:8889/entry.example/v.mp4?v=a%2Fb&rkey=111";
+        let raw_q_literal = "https://node-b.cdn.example:8889/entry.example/v.mp4?v=a/b&rkey=222";
+        let raw_q_plus = "https://node-a.cdn.example:8889/entry.example/v.mp4?v=a+b&rkey=111";
+        let raw_q_space = "https://node-b.cdn.example:8889/entry.example/v.mp4?v=a%20b&rkey=222";
         let other_host = "https://node-c.other.example/entry.example/v.mp4?rkey=222";
 
-        let target = |entry: &str, url: &str, redirected: bool| {
+        let target = |origin: &Origin, entry: &str, url: &str, redirected: bool| {
             let uri: Uri = url.parse().unwrap();
             origin.final_target(entry, url, &uri, redirected)
         };
 
         assert_eq!(
-            target("entry.example", node_a, true),
-            target("entry.example", node_b, true)
+            target(&origin, "entry.example", node_a, true),
+            target(&origin, "entry.example", node_b, true)
+        );
+        assert_eq!(
+            target(&origin, "entry.example", default_port, true),
+            target(&origin, "entry.example", explicit_443, true)
         );
         assert_ne!(
-            target("entry.example", node_a, true),
-            target("entry.example", diff_path, true)
+            target(&origin, "entry.example", node_a, true),
+            target(&origin, "entry.example", default_port, true)
         );
         assert_ne!(
-            target("entry.example", node_a, true),
-            target("entry.example", diff_query, true)
+            target(&origin, "entry.example", node_a, true),
+            target(&origin, "entry.example", other_port, true)
         );
         assert_ne!(
-            target("entry.example", node_a, true),
-            target("entry.example", other_host, true)
+            target(&origin, "entry.example", node_a, true),
+            target(&origin, "entry.example", diff_path, true)
         );
         assert_ne!(
-            target("other.example", node_a, true),
-            target("other.example", node_b, true)
+            target(&origin, "entry.example", node_a, true),
+            target(&origin, "entry.example", encoded_path, true)
         );
         assert_ne!(
-            target("entry.example", node_a, false),
-            target("entry.example", node_b, false)
+            target(&origin, "entry.example", node_a, true),
+            target(&origin, "entry.example", diff_query, true)
+        );
+        assert_ne!(
+            target(&origin, "entry.example", raw_q_encoded, true),
+            target(&origin, "entry.example", raw_q_literal, true)
+        );
+        assert_ne!(
+            target(&origin, "entry.example", raw_q_plus, true),
+            target(&origin, "entry.example", raw_q_space, true)
+        );
+        assert_ne!(
+            target(&origin, "entry.example", node_a, true),
+            target(&origin, "entry.example", other_host, true)
+        );
+        assert_ne!(
+            target(&origin, "other.example", node_a, true),
+            target(&origin, "other.example", node_b, true)
+        );
+        assert_ne!(
+            target(&origin, "entry.example", node_a, false),
+            target(&origin, "entry.example", node_b, false)
+        );
+
+        // Rule fingerprint is stable across array reordering and changes when
+        // rule contents change.
+        let reordered = Origin::parse_redirect_asset_rules(
+            r#"[
+                {"entryHosts":["other.example"],"targetHosts":["*.other.example"],"ignoreQuery":["sig"]},
+                {"entryHosts":["entry.example"],"targetHosts":["*.cdn.example"],"ignoreQuery":["rkey"]}
+            ]"#,
+        )
+        .unwrap();
+        let reordered_origin = Origin::new(Origin::parse_hosts("*").unwrap(), false)
+            .unwrap()
+            .with_redirect_asset_rules(reordered);
+        assert_eq!(
+            target(&origin, "entry.example", node_a, true),
+            target(&reordered_origin, "entry.example", node_a, true)
+        );
+
+        let modified = Origin::parse_redirect_asset_rules(
+            r#"[{"entryHosts":["entry.example"],"targetHosts":["*.cdn.example"],"ignoreQuery":["rkey","extra"]}]"#,
+        )
+        .unwrap();
+        let modified_origin = Origin::new(Origin::parse_hosts("*").unwrap(), false)
+            .unwrap()
+            .with_redirect_asset_rules(modified);
+        assert_ne!(
+            target(&origin, "entry.example", node_a, true),
+            target(&modified_origin, "entry.example", node_a, true)
         );
     }
 }

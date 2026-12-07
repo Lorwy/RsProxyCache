@@ -675,6 +675,68 @@ clip.ts
         self.assertEqual(self.get("0-199", path=source_query)[2], other)
         self.assertEqual((self.cache / "127.0.0.1" / "dispatch" / "different-query.mp4").read_bytes(), other)
 
+        # Raw query encoding differences in non-ignored parameters must also stay isolated.
+        source_raw_q = "/dispatch/raw-query.mp4"
+        self.origin.resources["/cdn/v.mp4?v=a%2Fb&rkey=1"] = ("video/mp4", self.origin.data)
+        self.origin.resources["/cdn/v.mp4?v=a/b&rkey=2"] = ("video/mp4", other)
+        self.origin.redirects[source_raw_q] = "/cdn/v.mp4?v=a%2Fb&rkey=1"
+        self.assertEqual(self.get("0-99", path=source_raw_q)[2], self.origin.data[:100])
+        self.origin.redirects[source_raw_q] = "/cdn/v.mp4?v=a/b&rkey=2"
+        self.assertEqual(self.get("0-199", path=source_raw_q)[2], other)
+        self.assertEqual((self.cache / "127.0.0.1" / "dispatch" / "raw-query.mp4").read_bytes(), other)
+
+        # Distinct target ports with identical host, path, and strong ETag must not stitch.
+        other_origin = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.origin_handler)
+        self.addCleanup(other_origin.server_close)
+        threading.Thread(target=other_origin.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(other_origin.shutdown)
+        other_origin.unsized = set()
+        other_origin.resources = {"/cdn/port.mp4?rkey=2": ("video/mp4", other)}
+        other_origin.redirects = {}
+        other_origin.range_caps = {}
+        other_origin.requests = []
+        other_origin.request_headers = []
+        other_origin.transfers = []
+        other_origin.transfer_lock = threading.Lock()
+        other_origin.fail_range = None
+        other_origin.fail_whole_path = None
+        other_origin.data = other
+        other_origin.etag = self.origin.etag
+        other_origin.expired = other_origin.ignore_range = other_origin.truncate = False
+        other_origin.head_unsupported = False
+        other_origin.delay = 0
+        other_origin.block_range = other_origin.block_path = None
+        other_origin.pause_body_range = None
+        other_origin.hold_body_range = None
+        other_origin.body_pause_seconds = 5
+        other_origin.release_range = threading.Event()
+
+        source_port = "/dispatch/different-port.mp4"
+        self.origin.resources["/cdn/port.mp4?rkey=1"] = ("video/mp4", self.origin.data)
+        self.origin.redirects[source_port] = "/cdn/port.mp4?rkey=1"
+        self.assertEqual(self.get("0-99", path=source_port)[2], self.origin.data[:100])
+        self.origin.redirects[source_port] = f"http://127.0.0.1:{other_origin.server_port}/cdn/port.mp4?rkey=2"
+        self.assertEqual(self.get("0-199", path=source_port)[2], other)
+        self.assertEqual((self.cache / "127.0.0.1" / "dispatch" / "different-port.mp4").read_bytes(), other)
+
+        # Changing the rule contents across restart must not reuse persisted ranges
+        # recorded under the old rule at the same array index.
+        source_rule_change = "/dispatch/rule-change.mp4"
+        self.origin.resources["/cdn/rule.mp4?rkey=1"] = ("video/mp4", self.origin.data)
+        self.origin.redirects[source_rule_change] = "/cdn/rule.mp4?rkey=1"
+        self.assertEqual(self.get("0-99", path=source_rule_change)[2], self.origin.data[:100])
+        self.stop()
+        updated_rules = [{
+            "entryHosts": ["127.0.0.1"],
+            "targetHosts": ["127.0.0.1"],
+            "ignoreQuery": ["rkey", "extra"],
+        }]
+        self.start(redirect_asset_rules=updated_rules)
+        self.origin.resources["/cdn/rule.mp4?rkey=2"] = ("video/mp4", other)
+        self.origin.redirects[source_rule_change] = "/cdn/rule.mp4?rkey=2"
+        self.assertEqual(self.get("0-199", path=source_rule_change)[2], other)
+        self.assertEqual((self.cache / "127.0.0.1" / "dispatch" / "rule-change.mp4").read_bytes(), other)
+
         # Without a strong ETag, even matching rules must not stitch across ranges.
         source_no_etag = "/dispatch/no-etag.mp4"
         self.origin.etag = None
