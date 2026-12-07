@@ -20,6 +20,35 @@ use tokio::{
 };
 use tokio_rustls::TlsConnector;
 
+use crate::events::{self, Failure};
+
+#[derive(Debug)]
+struct OriginHostDenied;
+
+impl std::fmt::Display for OriginHostDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("source host is not allowed")
+    }
+}
+
+impl std::error::Error for OriginHostDenied {}
+
+pub(crate) fn validation_failure(error: &anyhow::Error) -> Failure {
+    let code = if error.is::<OriginHostDenied>() {
+        "origin_host_denied"
+    } else if error.is::<OriginAddressDenied>() {
+        "origin_address_denied"
+    } else {
+        "invalid_source_url"
+    };
+    Failure {
+        code,
+        stage: "validate",
+        status: None,
+        retryable: false,
+    }
+}
+
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
@@ -274,12 +303,42 @@ impl Origin {
         ensure!(!authority.as_str().contains('@'), "userinfo is forbidden");
         ensure!(
             self.hosts.allows(&host(&uri)?.to_ascii_lowercase()),
-            "source host is not allowed"
+            OriginHostDenied
         );
         Ok(uri)
     }
 
     pub async fn fetch(
+        &self,
+        source: &str,
+        method: Method,
+        range: Option<&str>,
+    ) -> Result<Response<Incoming>> {
+        let result = self.fetch_inner(source, method, range).await;
+        if let Err(error) = &result {
+            events::record(|event| {
+                let failure = if error.is::<OriginHostDenied>() || error.is::<OriginAddressDenied>()
+                {
+                    validation_failure(error)
+                } else {
+                    Failure {
+                        code: if error.is::<tokio::time::error::Elapsed>() {
+                            "origin_timeout"
+                        } else {
+                            "origin_request_failed"
+                        },
+                        stage: "origin",
+                        status: None,
+                        retryable: true,
+                    }
+                };
+                event.note_failure_if_unset(failure);
+            });
+        }
+        result
+    }
+
+    async fn fetch_inner(
         &self,
         source: &str,
         method: Method,
@@ -294,7 +353,16 @@ impl Origin {
                 .context("origin headers timed out")?
                 .context("origin request failed")?;
             let status = response.status().as_u16();
-            let elapsed_ms = started.elapsed().as_millis();
+            let elapsed_ms = events::millis(started.elapsed());
+            events::record(|event| {
+                event.event(
+                    "origin_response",
+                    serde_json::json!({
+                        "url": events::event_origin(&source),
+                        "httpStatus": status, "hop": hop, "headersElapsedMs": elapsed_ms,
+                    }),
+                )
+            });
             if response.status().is_client_error() || response.status().is_server_error() {
                 tracing::warn!(
                     status,
@@ -313,16 +381,59 @@ impl Origin {
                 response.extensions_mut().insert(FinalUrl(source));
                 return Ok(response);
             }
-            let location = response
-                .headers()
-                .get(header::LOCATION)
-                .context("redirect without Location")?
-                .to_str()?;
-            source = if location.starts_with("https://") || location.starts_with("http://") {
-                location.to_owned()
-            } else {
-                url::Url::parse(&source)?.join(location)?.to_string()
+            let location = response.headers().get(header::LOCATION);
+            let target = (|| -> Result<String> {
+                let value = location.context("redirect without Location")?.to_str()?;
+                ensure!(!value.is_empty(), "empty redirect Location");
+                if value.starts_with("https://") || value.starts_with("http://") {
+                    Ok(value.to_owned())
+                } else {
+                    Ok(url::Url::parse(&source)?.join(value)?.to_string())
+                }
+            })();
+            let validation = target.as_deref().ok().map(|next| self.validate(next));
+            events::record(|event| {
+                let next = target.as_deref().ok();
+                let to_url = next.and_then(events::event_origin);
+                event.event(
+                    "redirect",
+                    serde_json::json!({
+                        "httpStatus": status, "hop": hop + 1,
+                        "fromUrl": events::event_origin(&source),
+                        "toUrl": to_url,
+                        "targetHost": to_url.as_deref().and_then(|url| url.parse::<Uri>().ok())
+                            .and_then(|uri| uri.host().map(str::to_owned)),
+                        "allowed": matches!(validation, Some(Ok(_))),
+                    }),
+                );
+            });
+            let redirect_failure = |code| {
+                events::record(|event| event.note_failure(Failure {
+                    code, stage: "redirect", status: Some(status), retryable: false,
+                }));
             };
+            let next = target.inspect_err(|_| {
+                redirect_failure(if location.is_none() {
+                    "redirect_missing_location"
+                } else {
+                    "redirect_invalid_location"
+                });
+            })?;
+            if let Some(Err(error)) = validation {
+                let mut failure = validation_failure(&error);
+                if failure.code == "origin_host_denied" {
+                    failure.status = Some(status);
+                    events::record(|event| event.note_failure(failure));
+                } else {
+                    redirect_failure("redirect_invalid_location");
+                }
+                return Err(error);
+            }
+            if hop == 5 {
+                redirect_failure("redirect_limit_exceeded");
+                break;
+            }
+            source = next;
         }
         bail!("too many redirects")
     }

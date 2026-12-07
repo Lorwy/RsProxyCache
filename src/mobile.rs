@@ -2,13 +2,19 @@ use std::{
     net::Ipv4Addr,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use anyhow::{Context, Result, ensure};
 use ring::hmac;
 use tokio::{net::TcpListener, runtime::Runtime, task::JoinHandle};
 
-use crate::{cache::Cache, origin::Origin, playback::Playback};
+use crate::{
+    cache::Cache,
+    events::{self, Failure},
+    origin::Origin,
+    playback::Playback,
+};
 
 static INSTANCE: Mutex<Option<Instance>> = Mutex::new(None);
 
@@ -41,7 +47,8 @@ fn start(dir: PathBuf, capacity: u64, hosts: &str, headers: &str, scope: &str) -
         .build()?;
     let listener = runtime.block_on(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
     let port = listener.local_addr()?.port();
-    let mut playback = Playback::new(Cache::open_recoverable(dir, capacity, scope)?, origin);
+    let mut playback = Playback::new(Cache::open_recoverable(dir, capacity, scope)?, origin)
+        .with_event_sender(events::MOBILE.clone());
     playback.signing_key = Some(
         hmac::Key::generate(hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
             .map_err(|_| anyhow::anyhow!("could not generate playback signing key"))?,
@@ -61,18 +68,41 @@ fn start(dir: PathBuf, capacity: u64, hosts: &str, headers: &str, scope: &str) -
     Ok(())
 }
 
-fn playback_url(source: &str) -> Result<String> {
-    let instance = INSTANCE.lock().unwrap();
-    let instance = instance.as_ref().context("proxy is closed")?;
-    ensure!(!instance.server.is_finished(), "proxy stopped unexpectedly");
-    instance.playback.origin.validate(source)?;
-    let key = instance.playback.signing_key.as_ref().unwrap();
-    Ok(format!(
-        "http://127.0.0.1:{}{}{}",
-        instance.port,
-        crate::playback::PREFIX,
-        sign(key, source)
-    ))
+fn playback_url(source: Result<&str>) -> Option<String> {
+    let started = Instant::now();
+    let unavailable = Failure {
+        code: "proxy_unavailable",
+        stage: "startup",
+        status: None,
+        retryable: true,
+    };
+    let result = (|| {
+        let source = source.as_ref().map_err(crate::origin::validation_failure)?;
+        let instance = INSTANCE.lock().unwrap();
+        let instance = instance.as_ref().ok_or(unavailable)?;
+        if instance.server.is_finished() {
+            return Err(unavailable);
+        }
+        instance
+            .playback
+            .origin
+            .validate(source)
+            .map_err(|error| crate::origin::validation_failure(&error))?;
+        let key = instance.playback.signing_key.as_ref().unwrap();
+        Ok(format!(
+            "http://127.0.0.1:{}{}{}",
+            instance.port,
+            crate::playback::PREFIX,
+            sign(key, source)
+        ))
+    })();
+    match result {
+        Ok(url) => Some(url),
+        Err(failure) => {
+            events::playback_url_failed(source.ok(), failure, started.elapsed());
+            None
+        }
+    }
 }
 
 pub(crate) fn sign(key: &hmac::Key, source: &str) -> String {
@@ -173,9 +203,27 @@ mod ffi {
 
     #[unsafe(no_mangle)]
     unsafe extern "C" fn rpc_playback_url(source: *const c_char) -> *mut c_char {
-        unsafe { input(source) }
-            .and_then(playback_url)
+        playback_url(unsafe { input(source) })
             .map(output)
+            .unwrap_or(ptr::null_mut())
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn rpc_cache_status(source: *const c_char) -> *mut c_char {
+        let status = (|| {
+            let source = unsafe { input(source) }.ok()?;
+            let instance = INSTANCE.lock().unwrap();
+            let instance = instance.as_ref()?;
+            if instance.server.is_finished() {
+                return None;
+            }
+            instance.playback.origin.validate(source).ok()?;
+            let complete = instance.playback.cache.is_published(source)?;
+            let source_id = events::event_resource(source).map(|resource| resource.id);
+            Some(serde_json::json!({"complete": complete, "sourceId": source_id}))
+        })();
+        status
+            .map(|status| output(status.to_string()))
             .unwrap_or(ptr::null_mut())
     }
 
@@ -239,15 +287,23 @@ mod ffi {
 mod tests {
     use super::*;
 
+    /// Tests here drive the process-wide proxy singleton, so they run one at a time.
+    static PROXY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_proxy() -> std::sync::MutexGuard<'static, ()> {
+        PROXY_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn embedded_proxy_does_not_expose_standalone_offline_http_route() {
         use std::io::{Read, Write};
         use std::net::TcpStream;
         use std::time::Duration;
 
+        let _serialized = lock_proxy();
         let directory = tempfile::tempdir().unwrap();
         start(directory.path().to_owned(), 4096, "example.com", "", "").unwrap();
-        let address = playback_url("https://example.com/movie.mp4").unwrap();
+        let address = playback_url(Ok("https://example.com/movie.mp4")).unwrap();
         let endpoint = address
             .strip_prefix("http://")
             .unwrap()
@@ -263,6 +319,21 @@ mod tests {
         connection.read_to_string(&mut response).unwrap();
         close();
         assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
+    }
+
+    #[test]
+    fn unavailable_embedded_proxy_reports_playback_url_failure() {
+        let _serialized = lock_proxy();
+        let mut events = crate::events::subscribe_mobile_events();
+        let source = "https://example.com/movie.mp4";
+        assert!(playback_url(Ok(source)).is_none());
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.kind, "error");
+        assert_eq!(event.source_url.as_deref(), Some("https://example.com"));
+        assert_eq!(event.source_id.as_deref().map(str::len), Some(64));
+        assert_eq!(event.request_id, None);
+        assert_eq!(event.payload["operation"], "playback_url");
+        assert_eq!(event.payload["code"], "proxy_unavailable");
     }
 
     #[test]

@@ -27,6 +27,8 @@ use tracing::Instrument;
 
 use crate::{
     cache::{self, Cache, CacheVersion, Entry, IntervalWriter, Metadata, Piece, WholeWriter},
+    event_queue::Hub,
+    events::{self, EventReceiver, Failure, InFlight, RequestEvents},
     hls::{self, Resource},
     origin::{FinalTarget, FinalUrl, Origin, TIMEOUT},
     range::{self, Requested},
@@ -46,9 +48,17 @@ pub(crate) const PREFIX: &str = "/rpc/v1/";
 #[derive(Clone)]
 pub(crate) struct OfflineFetch;
 
+#[derive(Clone, Copy)]
+enum PlaylistEntry<'a> {
+    Root(&'a str),
+    Child(Option<&'a str>),
+}
+
 pub struct Playback {
     pub(crate) downloads: crate::offline::Downloads,
     recent_variants: Mutex<HashMap<String, String>>,
+    hls_entries: Mutex<hls::Entries>,
+    events: Hub,
     pub cache: Arc<Cache>,
     pub origin: Origin,
     pub(crate) signing_key: Option<ring::hmac::Key>,
@@ -107,7 +117,8 @@ enum GapOutcome {
     Ready,
     Retry,
     Capped,
-    Failed(StatusCode),
+    Failed,
+    OriginHttpError(StatusCode),
 }
 
 struct GapFlight {
@@ -161,11 +172,37 @@ impl Playback {
             origin,
             downloads: Default::default(),
             recent_variants: Mutex::default(),
+            hls_entries: Mutex::default(),
+            events: Hub::default(),
             signing_key: None,
             proxy_base: None,
             request_locks: Mutex::default(),
             gaps: Mutex::default(),
             whole_flights: Mutex::default(),
+        }
+    }
+
+    /// Subscribe to playback events and explicit overload notifications.
+    pub fn subscribe_events(&self) -> EventReceiver {
+        self.events.subscribe()
+    }
+
+    /// Use a 500 ms reporting interval instead of the default 1000 ms.
+    pub fn with_fast_metrics(self) -> Self {
+        self.events.set_fast_metrics(true);
+        self
+    }
+
+    pub(crate) fn with_event_sender(mut self, sender: Hub) -> Self {
+        self.events = sender;
+        self
+    }
+
+    fn routed_source<'a>(&self, uri: &'a http::Uri) -> Option<&'a str> {
+        let source = uri.path_and_query()?.as_str().strip_prefix(PREFIX)?;
+        match &self.signing_key {
+            Some(key) => crate::mobile::verify(key, source),
+            None => Some(source),
         }
     }
 
@@ -178,18 +215,61 @@ impl Playback {
         let span = tracing::warn_span!("playback", request_id, cache_key = tracing::field::Empty);
         let started = Instant::now();
         let method = request.method().clone();
-        let response = async {
+        let telemetry = if self.events.has_receivers() {
+            self.routed_source(request.uri())
+                .filter(|source| !source.starts_with("offline/"))
+                .and_then(|source| {
+                    let (resource, entry, source) = hls::playback_route(source);
+                    let event_resource = events::event_resource(source);
+                    let category = resource.map(Resource::name).unwrap_or_else(|| {
+                        if source.split('?').next().is_some_and(hls::playlist_path) {
+                            "playlist"
+                        } else {
+                            "media"
+                        }
+                    });
+                    let range = request
+                        .headers()
+                        .get(header::RANGE)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(Requested::parse)
+                        .map(|range| range.upstream());
+                    let entry = match entry {
+                        Some(id) => self.hls_entries.lock().unwrap().lookup(id).map(|origin| {
+                            events::EventResource { origin, id: Arc::from(id) }
+                        }),
+                        None if resource.is_none() => event_resource.clone(),
+                        None => None,
+                    };
+                    RequestEvents::new(
+                        &self.events,
+                        request_id,
+                        entry,
+                        event_resource,
+                        serde_json::json!({
+                            "method": method.as_str(), "category": category, "range": range,
+                        }),
+                    )
+                })
+        } else {
+            None
+        };
+        let guard = InFlight(telemetry.clone());
+        let response = events::CURRENT.scope(telemetry, async {
             let response = match self.handle(request).await {
                 Ok(response) => response,
                 Err(error) => {
+                    events::record(|event| event.note_failure_if_unset(Failure {
+                        code: "playback_request_failed", stage: "prepare", status: None, retryable: true,
+                    }));
                     tracing::warn!(error = %format_args!("{error:#}"), "playback request failed");
                     plain(StatusCode::BAD_GATEWAY, "origin or cache request failed")
                 }
             };
             tracing::debug!(%method, status = response.status().as_u16(), elapsed_ms = started.elapsed().as_millis(), "response headers ready");
             response
-        }.instrument(span).await;
-        Ok(response)
+        }.instrument(span)).await;
+        Ok(guard.observe(response))
     }
 
     pub(crate) fn recent_variant(&self, source: &str) -> Option<String> {
@@ -200,11 +280,7 @@ impl Playback {
         self: &Arc<Self>,
         request: Request<impl Sized>,
     ) -> Result<Response<Body>> {
-        let Some(source) = request
-            .uri()
-            .path_and_query()
-            .and_then(|value| value.as_str().strip_prefix(PREFIX))
-        else {
+        let Some(source) = self.routed_source(request.uri()) else {
             return Ok(plain(StatusCode::NOT_FOUND, "unknown playback path"));
         };
         if self.signing_key.is_none()
@@ -212,20 +288,22 @@ impl Playback {
         {
             return self.download_request(&request, source);
         }
-        let source = if let Some(key) = &self.signing_key {
-            let Some(source) = crate::mobile::verify(key, source) else {
-                return Ok(plain(StatusCode::NOT_FOUND, "unknown playback path"));
-            };
-            source
-        } else {
-            source
+        let (resource, entry, source) = hls::playback_route(source);
+        let entry = match resource {
+            None => PlaylistEntry::Root(source),
+            Some(_) => PlaylistEntry::Child(entry),
         };
-        let (resource, source) = Resource::from_path(source);
-        let Ok(uri) = self.origin.validate(source) else {
-            return Ok(plain(
-                StatusCode::BAD_REQUEST,
-                "invalid or disallowed source URL",
-            ));
+        let uri = match self.origin.validate(source) {
+            Ok(uri) => uri,
+            Err(error) => {
+                events::record(|event| {
+                    event.note_failure(crate::origin::validation_failure(&error))
+                });
+                return Ok(plain(
+                    StatusCode::BAD_REQUEST,
+                    "invalid or disallowed source URL",
+                ));
+            }
         };
         let head = request.method() == Method::HEAD;
         if !head && request.method() != Method::GET {
@@ -248,13 +326,16 @@ impl Playback {
         if matches!(resource, None | Some(Resource::Playlist))
             && let Some(playlist) = self.cache.published_playlist(source)
         {
-            return self.playlist_response(&playlist, head);
+            if !head {
+                events::record(|event| event.bytes(false, playlist.len()));
+            }
+            return self.playlist_response(entry, &playlist, head);
         }
         if resource == Some(Resource::Playlist)
             || (resource.is_none() && hls::playlist_path(uri.path()))
         {
             let origin = self.origin.fetch(source, Method::GET, None).await?;
-            return self.playlist(source, origin, head).await;
+            return self.playlist(entry, source, origin, head).await;
         }
         if resource == Some(Resource::Key) {
             let origin = self
@@ -306,7 +387,7 @@ impl Playback {
                 && hls::playlist_type(origin.headers())
             {
                 let origin = self.origin.fetch(source, Method::GET, None).await?;
-                return self.playlist(source, origin, true).await;
+                return self.playlist(entry, source, origin, true).await;
             }
             return relay_headers(origin.status(), origin.headers(), empty());
         }
@@ -379,7 +460,7 @@ impl Playback {
                     origin = self.origin.fetch(source, Method::GET, None).await?;
                 }
             }
-            return self.playlist(source, origin, false).await;
+            return self.playlist(entry, source, origin, false).await;
         }
 
         match origin.status() {
@@ -459,15 +540,16 @@ impl Playback {
         let body = if status.is_success() {
             ensure!(status == StatusCode::OK, "unexpected HLS key status");
             identity(&headers)?;
-            ensure!(
-                content_length(&headers)?.is_none_or(|length| length == 16),
-                "invalid AES-128 key length"
-            );
+            if content_length(&headers)?.is_some_and(|length| length != 16) {
+                return Err(invalid_hls_key_length(status, "response"));
+            }
             if head {
                 empty()
             } else {
-                let bytes = collect_limited(origin.into_body(), 16).await?;
-                ensure!(bytes.len() == 16, "invalid AES-128 key length");
+                let bytes = collect_limited(origin, 16).await?;
+                if bytes.len() != 16 {
+                    return Err(invalid_hls_key_length(status, "body"));
+                }
                 full(bytes)
             }
         } else {
@@ -482,6 +564,7 @@ impl Playback {
 
     async fn playlist(
         &self,
+        entry: PlaylistEntry<'_>,
         source: &str,
         origin: Response<Incoming>,
         head: bool,
@@ -494,7 +577,7 @@ impl Playback {
         if !head {
             self.cache.observe_playlist(source, canonical.clone());
         }
-        self.playlist_response(&canonical, head)
+        self.playlist_response(entry, &canonical, head)
     }
 
     pub(crate) async fn canonical_playlist(&self, origin: Response<Incoming>) -> Result<String> {
@@ -515,27 +598,54 @@ impl Playback {
                 .context("missing playlist URL")?
                 .0,
         )?;
-        let body = collect_limited(origin.into_body(), hls::MAX_PLAYLIST_BYTES).await?;
+        let body = collect_limited(origin, hls::MAX_PLAYLIST_BYTES).await?;
         hls::rewrite(std::str::from_utf8(&body)?, |_, reference| {
             let address = hls::resolve(&base, reference)?;
-            self.origin.validate(&address)?;
+            self.validate_playlist_source(&address)?;
             Ok(address)
         })
     }
 
-    fn playlist_response(&self, canonical: &str, head: bool) -> Result<Response<Body>> {
-        let playlist = hls::rewrite(canonical, |resource, source| {
-            self.origin.validate(source)?;
-            let path = format!("hls/{}/{source}", resource.name());
-            let base = self.proxy_base.as_deref().unwrap_or("");
-            Ok(match &self.signing_key {
-                // Keep the OHOS absolute proxy base (the OHOS player mis-resolves
-                // relative URIs against a base that embeds the origin URL) AND the
-                // unified /rpc/v1/ prefix from the routing change.
-                Some(key) => format!("{base}{PREFIX}{}", crate::mobile::sign(key, &path)),
-                None => format!("{base}{PREFIX}{path}"),
+    fn validate_playlist_source(&self, source: &str) -> Result<()> {
+        self.origin.validate(source).map(|_| ()).inspect_err(|error| {
+            events::record(|event| event.note_failure(crate::origin::validation_failure(error)));
+        })
+    }
+
+    fn playlist_response(
+        &self,
+        entry: PlaylistEntry<'_>,
+        canonical: &str,
+        head: bool,
+    ) -> Result<Response<Body>> {
+        let entry = match entry {
+            PlaylistEntry::Root(source) => events::event_resource(source).map(|root| {
+                self.hls_entries.lock().unwrap().remember(root.origin, root.id.to_string())
+            }),
+            PlaylistEntry::Child(entry) => entry.map(str::to_owned),
+        };
+        let rewrite = |entry: Option<&str>| {
+            hls::rewrite(canonical, |resource, source| {
+                self.validate_playlist_source(source)?;
+                let kind = resource.name();
+                let path = match entry {
+                    Some(id) => format!("hls/{kind}/entry-id/{id}/{source}"),
+                    None => format!("hls/{kind}/{source}"),
+                };
+                // HarmonyOS needs an absolute proxy base for rewritten playback URLs.
+                let base = self.proxy_base.as_deref().unwrap_or("");
+                Ok(match &self.signing_key {
+                    Some(key) => format!("{base}{PREFIX}{}", crate::mobile::sign(key, &path)),
+                    None => format!("{base}{PREFIX}{path}"),
+                })
             })
-        })?;
+        };
+        let playlist = match rewrite(entry.as_deref()) {
+            Err(error) if entry.is_some() && error.is::<hls::RewrittenPlaylistTooLarge>() => {
+                rewrite(None)?
+            }
+            result => result?,
+        };
         Ok(Response::builder()
             .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
             .header(header::CONTENT_LENGTH, playlist.len())
@@ -661,9 +771,16 @@ impl Playback {
                         GapClaim::Waiting(mut completion) => {
                             let result = *completion.wait_for(Option::is_some).await?;
                             match result.context("missing gap outcome")? {
-                                GapOutcome::Failed(status) => {
+                                GapOutcome::OriginHttpError(status) => {
+                                    note_origin_http_error(status);
                                     return Ok(Prepared::Failure(plain(
                                         status,
+                                        "shared origin request failed",
+                                    )));
+                                }
+                                GapOutcome::Failed => {
+                                    return Ok(Prepared::Failure(plain(
+                                        StatusCode::BAD_GATEWAY,
                                         "shared origin request failed",
                                     )));
                                 }
@@ -699,7 +816,7 @@ impl Playback {
                         )?));
                     }
                     let (actual_span, actual) = partial_metadata(&response).inspect_err(|_| {
-                        flight.finish(GapOutcome::Failed(StatusCode::BAD_GATEWAY));
+                        flight.finish(GapOutcome::Failed);
                     })?;
                     if actual != *metadata {
                         tracing::info!("origin representation changed");
@@ -711,7 +828,7 @@ impl Playback {
                         return Ok(Prepared::CappedGap);
                     }
                     if actual_span != span {
-                        flight.finish(GapOutcome::Failed(StatusCode::BAD_GATEWAY));
+                        flight.finish(GapOutcome::Failed);
                         anyhow::bail!("unexpected origin byte range");
                     }
                     parts.push(Part::RemoteRange {
@@ -751,10 +868,10 @@ impl Playback {
         match result.as_ref().map(Response::status) {
             Ok(StatusCode::RANGE_NOT_SATISFIABLE | StatusCode::PARTIAL_CONTENT) => {}
             Ok(status) if status.is_client_error() || status.is_server_error() => {
-                flight.finish(GapOutcome::Failed(status));
+                flight.finish(GapOutcome::OriginHttpError(status));
             }
             _ => {
-                flight.finish(GapOutcome::Failed(StatusCode::BAD_GATEWAY));
+                flight.finish(GapOutcome::Failed);
                 ensure!(result.is_err(), "origin ignored Range");
             }
         }
@@ -773,7 +890,8 @@ impl Playback {
             .try_with(Clone::clone)
             .ok()
             .flatten();
-        tokio::spawn(cache::DOWNLOAD_CACHE_FAILURE.scope(failure, async move {
+        let telemetry = events::CURRENT.try_with(Clone::clone).ok().flatten();
+        tokio::spawn(cache::DOWNLOAD_CACHE_FAILURE.scope(failure, events::CURRENT.scope(telemetry, async move {
             let _guard = guard;
             for part in parts {
                 let result = match part {
@@ -802,7 +920,7 @@ impl Playback {
                             flight.finish(if result.is_ok() {
                                 GapOutcome::Ready
                             } else {
-                                GapOutcome::Failed(StatusCode::BAD_GATEWAY)
+                                GapOutcome::Failed
                             });
                         }
                         result
@@ -831,7 +949,7 @@ impl Playback {
                     break;
                 }
             }
-        }.in_current_span()));
+        }.in_current_span())));
         StreamBody::new(stream::unfold(receiver, |mut receiver| async {
             receiver.recv().await.map(|frame| (frame, receiver))
         }))
@@ -852,6 +970,7 @@ impl Playback {
             .origin
             .fetch(source, Method::GET, Some(&range::upstream(&span)))
             .await?;
+        note_origin_http_error(response.status());
         ensure!(
             response.status() == StatusCode::PARTIAL_CONTENT,
             "origin did not return the missing stream range"
@@ -890,6 +1009,7 @@ async fn send_local(
         let size = (remaining.min(buffer.len() as u64)) as usize;
         let size = file.read(&mut buffer[..size]).await?;
         ensure!(size != 0, "cache file ended early");
+        events::record(|event| event.bytes(false, size));
         sender
             .send(Ok(Frame::data(Bytes::copy_from_slice(&buffer[..size]))))
             .await?;
@@ -907,17 +1027,20 @@ async fn send_remote(
     let mut received = 0_u64;
     let mut last = None;
     let disconnected = loop {
+        let started = Instant::now();
         let frame = tokio::select! {
             _ = sender.closed() => break true,
-            frame = timeout(TIMEOUT, body.frame()) => frame?,
+            frame = timeout(TIMEOUT, body.frame()) => frame,
         };
-        let Some(frame) = frame else { break false };
+        events::record(|event| event.add_origin_body_elapsed(started.elapsed()));
+        let Some(frame) = frame? else { break false };
         let Ok(data) = frame?.into_data() else {
             continue;
         };
         if data.is_empty() {
             continue;
         }
+        events::record(|event| event.bytes(true, data.len()));
         received = received
             .checked_add(data.len() as u64)
             .context("body too large")?;
@@ -1038,11 +1161,42 @@ fn origin_metadata(response: &Response<Incoming>, size: u64) -> Result<Metadata>
     })
 }
 
-async fn collect_limited(body: Incoming, limit: usize) -> Result<Bytes> {
-    Ok(timeout(TIMEOUT, Limited::new(body, limit).collect())
-        .await?
-        .map_err(anyhow::Error::from_boxed)?
-        .to_bytes())
+fn invalid_hls_key_length(status: StatusCode, stage: &'static str) -> anyhow::Error {
+    events::record(|event| event.note_failure_if_unset(Failure {
+        code: "invalid_hls_key_length",
+        stage,
+        status: Some(status.as_u16()),
+        retryable: false,
+    }));
+    anyhow::anyhow!("invalid AES-128 key length")
+}
+
+async fn collect_limited(origin: Response<Incoming>, limit: usize) -> Result<Bytes> {
+    let status = origin.status().as_u16();
+    let body = origin.into_body().map_frame(|frame| {
+        if let Some(data) = frame.data_ref() {
+            events::record(|event| event.bytes(true, data.len()));
+        }
+        frame
+    });
+    let started = Instant::now();
+    let result = match timeout(TIMEOUT, Limited::new(body, limit).collect()).await {
+        Ok(result) => result.map_err(anyhow::Error::from_boxed).map(|body| body.to_bytes()),
+        Err(error) => Err(error.into()),
+    };
+    events::record(|event| event.add_origin_body_elapsed(started.elapsed()));
+    result.inspect_err(|error| {
+        events::record(|event| event.note_failure_if_unset(Failure {
+            code: if error.is::<tokio::time::error::Elapsed>() {
+                "body_timeout"
+            } else {
+                "body_read_failed"
+            },
+            stage: "body",
+            status: Some(status),
+            retryable: !error.is::<http_body_util::LengthLimitError>(),
+        }));
+    })
 }
 
 fn content_length(headers: &HeaderMap) -> Result<Option<u64>> {
@@ -1086,7 +1240,19 @@ fn media_response(
     Ok(response.body(body)?)
 }
 
+fn note_origin_http_error(status: StatusCode) {
+    if status.is_client_error() || status.is_server_error() {
+        events::record(|event| event.note_failure_if_unset(Failure {
+            code: "origin_http_error",
+            stage: "response",
+            status: Some(status.as_u16()),
+            retryable: status.is_server_error(),
+        }));
+    }
+}
+
 fn relay_headers(status: StatusCode, headers: &HeaderMap, body: Body) -> Result<Response<Body>> {
+    note_origin_http_error(status);
     let mut response = Response::builder().status(status);
     if status.is_success() {
         for name in [
@@ -1131,4 +1297,22 @@ pub(crate) fn full(bytes: Bytes) -> Body {
     Full::new(bytes)
         .map_err(|never| match never {})
         .boxed_unsync()
+}
+
+#[cfg(test)]
+#[test]
+fn large_signed_playlist_remains_playable_with_shorter_urls() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = Cache::open(root.path().to_owned(), 1024 * 1024, "").unwrap();
+    let origin = Origin::new(Origin::parse_hosts("media.example.com").unwrap(), false).unwrap();
+    let mut playback = Playback::new(cache, origin);
+    playback.signing_key = Some(
+        ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[1; 32]),
+    );
+    let _events = playback.subscribe_events();
+    let source = "https://media.example.com/main.m3u8";
+    let segment = "#EXTINF:1,\nhttps://media.example.com/segment.ts\n";
+    let manifest = format!("#EXTM3U\n{}#EXT-X-ENDLIST\n", segment.repeat(50_000));
+    assert!(manifest.len() < hls::MAX_PLAYLIST_BYTES);
+    assert!(playback.playlist_response(PlaylistEntry::Root(source), &manifest, true).is_ok());
 }

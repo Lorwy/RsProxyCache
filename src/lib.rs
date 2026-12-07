@@ -1,4 +1,6 @@
 pub mod cache;
+mod event_queue;
+pub mod events;
 mod hls;
 mod offline;
 pub mod origin;
@@ -6,6 +8,7 @@ pub mod playback;
 mod range;
 
 mod mobile;
+mod mobile_events;
 
 #[cfg(target_env = "ohos")]
 mod ohos_log;
