@@ -63,13 +63,28 @@ fn record_io_failure(error: Option<&std::io::Error>, otherwise: DownloadCacheFai
     );
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Metadata {
     pub target: String,
     pub size: u64,
     pub etag: Option<String>,
     pub content_type: Option<String>,
 }
+
+impl PartialEq for Metadata {
+    fn eq(&self, other: &Self) -> bool {
+        // Under a single source cache key, a strong ETag (RFC 9110) identifies
+        // the exact byte representation even when 302 CDN dispatch rotates edge
+        // nodes or per-request query tokens. Without a strong ETag, keep strict
+        // final-target equality.
+        self.size == other.size
+            && self.etag == other.etag
+            && self.content_type == other.content_type
+            && (self.etag.is_some() || self.target == other.target)
+    }
+}
+
+impl Eq for Metadata {}
 
 const INTERNAL: &str = ".rpc";
 

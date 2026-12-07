@@ -70,8 +70,11 @@ class Origin(http.server.BaseHTTPRequestHandler):
             return
 
         if self.path in state.redirects:
+            target = state.redirects[self.path]
+            if callable(target):
+                target = target()
             self.send_response(302)
-            self.send_header("Location", state.redirects[self.path])
+            self.send_header("Location", target)
             self.end_headers()
             return
         content_type, data = state.resources.get(self.path, ("video/mp4", data))
@@ -599,6 +602,57 @@ clip.ts
         self.assertEqual(self.get("0-99", path=source)[0], 502)
         self.assertNotIn(("GET", target, None), self.origin.requests)
         self.assertFalse((self.cache / "127.0.0.1" / "dispatch" / "movie.mp4").exists())
+
+    def test_rotating_redirect_targets_with_same_strong_etag_publish_complete_mp4(self):
+        self.start()
+        source = "/dispatch/rotating.mp4"
+        targets = iter([
+            "/node-a/movie.mp4?rkey=1",
+            "/node-b/movie.mp4?rkey=2",
+            "/node-c/movie.mp4?rkey=3",
+        ])
+        self.origin.redirects[source] = lambda: next(targets)
+
+        self.assertEqual(self.get("0-1", path=source)[2], self.origin.data[:2])
+        self.assertEqual(self.get("0-99", path=source)[2], self.origin.data[:100])
+        self.assertEqual(self.get("100-199", path=source)[2], self.origin.data[100:])
+
+        published = self.cache / "127.0.0.1" / "dispatch" / "rotating.mp4"
+        self.assertEqual(published.read_bytes(), self.origin.data)
+        self.assertEqual(list((self.cache / ".rpc").glob("*.part")), [])
+
+        self.origin.requests.clear()
+        self.origin.expired = True
+        self.assertEqual(self.get("0-199", path=source)[2], self.origin.data)
+        self.assertEqual(self.origin.requests, [])
+
+    def test_rotating_redirect_targets_respect_etag_changes_and_missing_etag(self):
+        self.start()
+        source = "/dispatch/versioned.mp4"
+        replacement = bytes(b ^ 0xFF for b in self.origin.data)
+        target_v1 = "/node-a/movie.mp4?rkey=1"
+        target_v2 = "/node-b/movie.mp4?rkey=2"
+        self.origin.resources[target_v1] = ("video/mp4", self.origin.data)
+        self.origin.resources[target_v2] = ("video/mp4", replacement)
+        self.origin.redirects[source] = target_v1
+        self.assertEqual(self.get("0-99", path=source)[2], self.origin.data[:100])
+
+        # Changing the strong ETag across redirect targets must invalidate the
+        # old prefix rather than stitching bytes from different versions.
+        self.origin.redirects[source] = target_v2
+        self.origin.etag = '"two"'
+        self.assertEqual(self.get("0-199", path=source)[2], replacement)
+        published = self.cache / "127.0.0.1" / "dispatch" / "versioned.mp4"
+        self.assertEqual(published.read_bytes(), replacement)
+
+        # Without a strong ETag, rotating redirect targets must not stitch.
+        source_no_etag = "/dispatch/no-etag.mp4"
+        self.origin.etag = None
+        self.origin.redirects[source_no_etag] = target_v1
+        self.assertEqual(self.get("0-99", path=source_no_etag)[2], self.origin.data[:100])
+        self.origin.redirects[source_no_etag] = target_v2
+        self.assertEqual(self.get("100-199", path=source_no_etag)[2], replacement[100:])
+        self.assertFalse((self.cache / "127.0.0.1" / "dispatch" / "no-etag.mp4").exists())
 
     def test_fragmented_mp4_publishes_at_exact_publication_capacity(self):
         self.start(capacity=2 * len(self.origin.data))
