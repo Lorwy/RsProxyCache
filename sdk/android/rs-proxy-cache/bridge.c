@@ -15,6 +15,10 @@ extern char *rpc_set_metrics_interval_ms(uint32_t);
 extern void *rpc_open_event_reader(void);
 extern char *rpc_poll_event_reader(void *);
 extern void rpc_close_event_reader(void *);
+extern void *rpc_open_log_reader(const char *);
+extern char *rpc_poll_log_reader(void *);
+extern void rpc_commit_log_delivery(void *);
+extern void rpc_close_log_reader(void *);
 
 /* Rust returns standard UTF-8. NewStringUTF only accepts modified UTF-8 and
  * rejects supplementary characters, so decode through String(byte[], UTF-8). */
@@ -126,4 +130,29 @@ JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativePollEv
 JNIEXPORT void JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativeCloseEventReader(
         JNIEnv *env, jclass type, jlong reader) {
     rpc_close_event_reader((void *)(uintptr_t)reader);
+}
+
+JNIEXPORT jlong JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativeOpenLogReader(
+        JNIEnv *env, jclass type, jbyteArray minimum_level) {
+    if (!minimum_level) return 0;
+    jbyte *bytes = (*env)->GetByteArrayElements(env, minimum_level, NULL);
+    if (!bytes) return 0;
+    void *reader = rpc_open_log_reader((const char *)bytes);
+    (*env)->ReleaseByteArrayElements(env, minimum_level, bytes, JNI_ABORT);
+    return (jlong)(uintptr_t)reader;
+}
+
+JNIEXPORT jstring JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativePollLogReader(
+        JNIEnv *env, jclass type, jlong reader) {
+    return java_string(env, rpc_poll_log_reader((void *)(uintptr_t)reader));
+}
+
+JNIEXPORT void JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativeCommitLogDelivery(
+        JNIEnv *env, jclass type, jlong reader) {
+    rpc_commit_log_delivery((void *)(uintptr_t)reader);
+}
+
+JNIEXPORT void JNICALL Java_cn_gavinliu_rsproxycache_NativeProxy_nativeCloseLogReader(
+        JNIEnv *env, jclass type, jlong reader) {
+    rpc_close_log_reader((void *)(uintptr_t)reader);
 }

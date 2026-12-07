@@ -1,6 +1,5 @@
 import AVFoundation
 import Foundation
-import RsProxyCache
 
 final class ProxyController: ObservableObject {
     @Published var status = "Enter a video URL."
@@ -10,12 +9,13 @@ final class ProxyController: ObservableObject {
     @Published var cacheFiles: [String] = []
     @Published var busy = false
 
+    private let proxy = RsProxyCacheClient.shared
     private let queue = DispatchQueue(label: "cn.gavinliu.rsproxycache.example")
     private var started = false // Access only on queue.
     private var activeSource: String? // Access only on queue.
     private var activeSourceId: String? // Access only on queue.
     private var activeGeneration = 0 // Access only on queue.
-    private var eventContext: UnsafeMutableRawPointer? // Access only on queue until deinit.
+    private var observingEvents = false // Access only on queue until deinit.
     private var cacheRefreshPending = false // Access only on queue.
     private var gapNeedsRefresh = false // Access only on queue.
     private var gapRetryGeneration: Int? // Access only on queue.
@@ -27,30 +27,13 @@ final class ProxyController: ObservableObject {
     let cacheDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("video", isDirectory: true)
 
-    private func takeString(_ pointer: UnsafeMutablePointer<CChar>?) -> String? {
-        guard let pointer = pointer else { return nil }
-        defer { rpc_free_string(pointer) }
-        return String(cString: pointer)
-    }
-
-    private final class EventContext {
-        weak var controller: ProxyController?
-
-        init(_ controller: ProxyController) { self.controller = controller }
-    }
-
     private func observeEvents() {
-        guard eventContext == nil else { return }
-        let context = Unmanaged.passRetained(EventContext(self)).toOpaque()
-        if let error = rpc_set_event_callback({ json, context in
-            guard let context else { return }
-            let observer = Unmanaged<EventContext>.fromOpaque(context).takeUnretainedValue()
-            observer.controller?.enqueueEvent(String(cString: json))
-        }, context) {
-            rpc_free_string(error)
-            Unmanaged<EventContext>.fromOpaque(context).release()
-        } else {
-            eventContext = context
+        guard !observingEvents else { return }
+        do {
+            try proxy.setEventListener { [weak self] json in self?.enqueueEvent(json) }
+            observingEvents = true
+        } catch {
+            NSLog("Could not subscribe to proxy events: %@", error.localizedDescription)
         }
     }
 
@@ -95,7 +78,7 @@ final class ProxyController: ObservableObject {
         queue.asyncAfter(deadline: .now() + .seconds(delay)) { [weak self] in
             guard let self, self.started, self.activeGeneration == generation else { return }
             if self.downloadInProgress, let source = self.activeSource {
-                let status = source.withCString { self.takeString(rpc_download_progress($0)) }
+                let status = self.proxy.downloadProgress(for: source)
                 self.updateDownloadActivity(status)
             }
             self.refreshPublishedCache()
@@ -128,7 +111,7 @@ final class ProxyController: ObservableObject {
     private func refreshPublishedCache() -> Bool? {
         guard started, let source = activeSource else { return nil }
         let current = activeGeneration
-        let status = source.withCString { takeString(rpc_cache_status($0)) }
+        let status = proxy.cacheStatus(for: source)
         let snapshot = status.flatMap {
             try? JSONDecoder().decode(PublishedCache.self, from: Data($0.utf8))
         }
@@ -146,11 +129,7 @@ final class ProxyController: ObservableObject {
     }
 
     deinit {
-        if let eventContext {
-            rpc_clear_event_callback({ context in
-                if let context { Unmanaged<EventContext>.fromOpaque(context).release() }
-            }, eventContext)
-        }
+        if observingEvents { proxy.clearEventListener() }
     }
 
     func play(source: String, additionalHosts: String) {
@@ -171,22 +150,20 @@ final class ProxyController: ObservableObject {
         status = "Starting proxy…"
         cacheStatus = "Published cache status unavailable."
         queue.async { [self] in
-            if started { rpc_close(); started = false; activeSource = nil }
+            if started { proxy.close(); started = false; activeSource = nil }
             activeSourceId = nil
             playbackInProgress = false
             downloadInProgress = false
             gapRetryGeneration = nil
             gapNeedsRefresh = false
-            let error = input.hosts.joined(separator: ",").withCString { hosts in
-                cacheDirectory.path.withCString { directory in
-                    takeString(rpc_start(directory, 64 * 1024 * 1024, hosts, nil, nil))
-                }
-            }
-            guard error == nil else {
+            do {
+                try proxy.start(directory: cacheDirectory.path, capacityBytes: 64 * 1024 * 1024,
+                                originHosts: input.hosts)
+            } catch {
                 DispatchQueue.main.async { [self] in
                     guard current == generation else { return }
                     busy = false
-                    status = "Proxy could not start: \(error!)"
+                    status = "Proxy could not start: \(error.localizedDescription)"
                 }
                 return
             }
@@ -195,7 +172,7 @@ final class ProxyController: ObservableObject {
             activeGeneration = current
             observeEvents()
             refreshPublishedCache()
-            let address = input.source.withCString { takeString(rpc_playback_url($0)) }
+            let address = proxy.playbackUrl(for: input.source)
             playbackInProgress = address != nil
             DispatchQueue.main.async { [self] in
                 guard current == generation else { return }
@@ -248,12 +225,11 @@ final class ProxyController: ObservableObject {
                 }
                 return
             }
-            let result = source.withCString { value -> String? in
-                switch action {
-                case .start: return takeString(rpc_download_start(value, 0))
-                case .cancel: return takeString(rpc_download_cancel(value))
-                case .progress: return takeString(rpc_download_progress(value))
-                }
+            let result: String?
+            switch action {
+            case .start: result = proxy.startDownload(source: source)
+            case .cancel: result = proxy.cancelDownload(for: source)
+            case .progress: result = proxy.downloadProgress(for: source)
             }
             updateDownloadActivity(result)
             refreshPublishedCache()
@@ -289,7 +265,7 @@ final class ProxyController: ObservableObject {
         playbackObservation = nil
         cacheStatus = "Published cache status unavailable."
         queue.async { [self] in
-            if started { rpc_close(); started = false; activeSource = nil }
+            if started { proxy.close(); started = false; activeSource = nil }
             activeSourceId = nil
             playbackInProgress = false
             downloadInProgress = false

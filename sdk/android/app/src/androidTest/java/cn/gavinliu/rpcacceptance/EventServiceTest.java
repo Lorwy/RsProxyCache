@@ -89,6 +89,16 @@ public class EventServiceTest {
         }
     }
 
+    @Test public void logAcknowledgementsReleaseTheNextDelivery() throws Exception {
+        CountDownLatch logs = new CountDownLatch(2);
+        try (ProxyCacheClient client = new ProxyCacheClient(app)) {
+            client.setLogListener(ProxyCacheClient.LogLevel.DEBUG, log -> logs.countDown());
+            readRange(client.playbackUrl(source));
+            assertTrue("The log stream must continue after the first acknowledgement",
+                    logs.await(10, TimeUnit.SECONDS));
+        }
+    }
+
     @Test public void listenerReceivesRequestLifecycleAcrossProcesses() throws Exception {
         try (ProxyCacheClient client = new ProxyCacheClient(app)) {
             client.setEventListener(this::record);

@@ -1,6 +1,19 @@
 plugins {
     id 'com.android.library'
+    id 'maven-publish'
 }
+
+def repo = rootProject.layout.projectDirectory.dir('../..')
+def sdkVersion = providers.fileContents(repo.file('Cargo.toml')).asText.map { manifest ->
+    def versionLine = manifest.readLines().find { it.startsWith('version = ') }
+    versionLine.split('"')[1]
+}
+def publicationVersion = providers.gradleProperty('rsProxyCacheVersion')
+        .orElse(sdkVersion.map { it + '-SNAPSHOT' })
+def publicationGroup = providers.gradleProperty('rsProxyCacheGroupId').orElse('cn.gavinliu')
+def publicationRepository = providers.gradleProperty('rsProxyCacheRepositoryUrl')
+def publicationUsername = providers.environmentVariable('MAVEN_USERNAME')
+def publicationPassword = providers.environmentVariable('MAVEN_PASSWORD')
 
 android {
     namespace = 'cn.gavinliu.rsproxycache'
@@ -11,9 +24,13 @@ android {
         minSdk = 24
         consumerProguardFiles 'consumer-rules.pro'
     }
+    publishing {
+        singleVariant('release') {
+            withSourcesJar()
+        }
+    }
 }
 
-def repo = rootProject.layout.projectDirectory.dir('../..')
 def ndkOverride = providers.environmentVariable('ANDROID_NDK_HOME')
 def configuredNdk = androidComponents.sdkComponents.ndkDirectory.map { it.asFile.absolutePath }
 
@@ -24,7 +41,7 @@ abstract class BuildProxyJni extends Exec {
 
 def buildProxyJni = tasks.register('buildProxyJni', BuildProxyJni) {
     jniDirectory.set(layout.buildDirectory.dir('generated/proxyJni'))
-    inputs.files(repo.files('Cargo.toml', 'Cargo.lock'), repo.dir('src'),
+    inputs.files(repo.files('Cargo.toml', 'Cargo.lock', 'sdk/remap-rustc.sh'), repo.dir('src'),
             layout.projectDirectory.files('bridge.c', 'build-native.sh'))
     def ndkPath = ndkOverride.orElse(configuredNdk)
     inputs.property('ndkPath', ndkPath)
@@ -37,5 +54,37 @@ def buildProxyJni = tasks.register('buildProxyJni', BuildProxyJni) {
 androidComponents {
     onVariants(selector().all()) { variant ->
         variant.sources.jniLibs.addGeneratedSourceDirectory(buildProxyJni) { it.jniDirectory }
+    }
+}
+
+publishing {
+    publications {
+        register('release', MavenPublication) {
+            groupId = publicationGroup.get()
+            artifactId = 'rs-proxy-cache'
+            version = publicationVersion.get()
+        }
+    }
+    repositories {
+        if (publicationRepository.isPresent()) {
+            maven {
+                name = 'distribution'
+                url = uri(publicationRepository.get())
+                if (publicationUsername.isPresent() || publicationPassword.isPresent()) {
+                    credentials {
+                        username = publicationUsername.orNull
+                        password = publicationPassword.orNull
+                    }
+                }
+            }
+        }
+    }
+}
+
+components.configureEach { component ->
+    if (component.name == 'release') {
+        publishing.publications.named('release', MavenPublication) {
+            from(component)
+        }
     }
 }

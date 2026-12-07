@@ -12,7 +12,8 @@
 		62D8E52D03B9A864486792E6 /* PlaybackInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 019E705603D4F5821A6A847F /* PlaybackInput.swift */; };
 		B238C99822016C86069F6EC7 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFBAE6E15D65C02C532673F3 /* ContentView.swift */; };
 		DB1305AE9A01F85E0ED40245 /* ProxyExampleApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6474BA7C28F6B3B51B4738C /* ProxyExampleApp.swift */; };
-		EE04FEB9D82E8B094AF84601 /* RsProxyCache.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = D8B72090EFD977D6E89B9017 /* RsProxyCache.xcframework */; };
+		EE04FEB9D82E8B094AF84601 /* RsProxyCacheCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = D8B72090EFD977D6E89B9017 /* RsProxyCacheCore.xcframework */; };
+		0B584F76C4AC4F2580D8112A /* RsProxyCacheClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 143C8E2E49F743DEA80071F2 /* RsProxyCacheClient.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -22,8 +23,9 @@
 		420F06BB7E89BA8EA2D1171D /* ProxyController.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ProxyController.swift; sourceTree = "<group>"; };
 		7F347CEE1BB4C6F67FE9E7E9 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
 		A6474BA7C28F6B3B51B4738C /* ProxyExampleApp.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ProxyExampleApp.swift; sourceTree = "<group>"; };
-		D8B72090EFD977D6E89B9017 /* RsProxyCache.xcframework */ = {isa = PBXFileReference; includeInIndex = 1; name = RsProxyCache.xcframework; path = ../../target/sdk/RsProxyCache.xcframework; sourceTree = "<group>"; };
+		D8B72090EFD977D6E89B9017 /* RsProxyCacheCore.xcframework */ = {isa = PBXFileReference; includeInIndex = 1; path = RsProxyCacheCore.xcframework; sourceTree = SOURCE_ROOT; };
 		FFBAE6E15D65C02C532673F3 /* ContentView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		143C8E2E49F743DEA80071F2 /* RsProxyCacheClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = RsProxyCacheClient.swift; path = Sources/RsProxyCacheClient.swift; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -32,7 +34,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				277C30166E48A4A32F512B02 /* Foundation.framework in Frameworks */,
-				EE04FEB9D82E8B094AF84601 /* RsProxyCache.xcframework in Frameworks */,
+				EE04FEB9D82E8B094AF84601 /* RsProxyCacheCore.xcframework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -70,6 +72,7 @@
 				FFBAE6E15D65C02C532673F3 /* ContentView.swift */,
 				019E705603D4F5821A6A847F /* PlaybackInput.swift */,
 				420F06BB7E89BA8EA2D1171D /* ProxyController.swift */,
+				143C8E2E49F743DEA80071F2 /* RsProxyCacheClient.swift */,
 				13CB1AEEF746E54F604C0803 /* Info.plist */,
 			);
 			name = Example;
@@ -82,7 +85,7 @@
 				17F57DD899D72B9EA03D41F3 /* Products */,
 				458ACDBD7B9392055398D5BF /* Frameworks */,
 				B607AF609A74DE3D61493784 /* Example */,
-				D8B72090EFD977D6E89B9017 /* RsProxyCache.xcframework */,
+				D8B72090EFD977D6E89B9017 /* RsProxyCacheCore.xcframework */,
 			);
 			sourceTree = "<group>";
 		};
@@ -154,6 +157,7 @@
 				B238C99822016C86069F6EC7 /* ContentView.swift in Sources */,
 				62D8E52D03B9A864486792E6 /* PlaybackInput.swift in Sources */,
 				3C642E4FBC9691A7A8022B0D /* ProxyController.swift in Sources */,
+				0B584F76C4AC4F2580D8112A /* RsProxyCacheClient.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

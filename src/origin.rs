@@ -728,22 +728,22 @@ mod tests {
 
     #[test]
     fn wildcard_rules_match_subdomains_on_dot_boundaries() {
-        let origin = Origin::new(rules("*.tinman.cn"), false).unwrap();
-        assert!(origin.validate("https://a.tinman.cn/v.mp4").is_ok());
-        assert!(origin.validate("https://a.b.tinman.cn/v.mp4").is_ok());
-        assert!(origin.validate("https://A.TINMAN.CN/v.mp4").is_ok());
+        let origin = Origin::new(rules("*.example.test"), false).unwrap();
+        assert!(origin.validate("https://a.example.test/v.mp4").is_ok());
+        assert!(origin.validate("https://a.b.example.test/v.mp4").is_ok());
+        assert!(origin.validate("https://A.EXAMPLE.TEST/v.mp4").is_ok());
         // The apex and lookalike hosts are not subdomains.
-        assert!(origin.validate("https://tinman.cn/v.mp4").is_err());
-        assert!(origin.validate("https://eviltinman.cn/v.mp4").is_err());
-        assert!(origin.validate("https://tinman.cn.evil.com/v.mp4").is_err());
+        assert!(origin.validate("https://example.test/v.mp4").is_err());
+        assert!(origin.validate("https://evilexample.test/v.mp4").is_err());
+        assert!(origin.validate("https://example.test.other.test/v.mp4").is_err());
     }
 
     #[test]
     fn wildcard_and_exact_rules_combine() {
-        let origin = Origin::new(rules("tinman.cn,*.tinman.cn"), false).unwrap();
-        assert!(origin.validate("https://tinman.cn/v.mp4").is_ok());
-        assert!(origin.validate("https://a.tinman.cn/v.mp4").is_ok());
-        assert!(origin.validate("https://tinman.com/v.mp4").is_err());
+        let origin = Origin::new(rules("example.test,*.example.test"), false).unwrap();
+        assert!(origin.validate("https://example.test/v.mp4").is_ok());
+        assert!(origin.validate("https://a.example.test/v.mp4").is_ok());
+        assert!(origin.validate("https://example.invalid/v.mp4").is_err());
     }
 
     #[test]

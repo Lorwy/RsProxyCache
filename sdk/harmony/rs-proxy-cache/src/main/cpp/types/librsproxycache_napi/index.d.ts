@@ -11,3 +11,7 @@ export const cacheStatus: (source: string) => string | null;
 export const closeEventReader: () => void;
 export const setMetricsIntervalMs: (intervalMs: number) => string | null;
 export const assertEventReaderOwner: () => void;
+export const openLogReader: (minimumLevel: string) => void;
+export const pollLogReader: () => string | null;
+export const closeLogReader: () => void;
+export const assertLogReaderOwner: () => void;
