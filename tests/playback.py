@@ -60,6 +60,11 @@ class Origin(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if requested is None and self.path == state.fail_whole_path:
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if state.expired:
             self.send_error(403)
             return
@@ -148,6 +153,7 @@ class PlaybackTests(unittest.TestCase):
         origin.transfers = []
         origin.transfer_lock = threading.Lock()
         origin.fail_range = None
+        origin.fail_whole_path = None
         origin.data = bytes(range(200))
         origin.etag = '"one"'
         origin.expired = origin.ignore_range = origin.truncate = False
@@ -521,7 +527,7 @@ clip.ts
         self.assertEqual(published.read_bytes(), self.origin.data)
 
     def test_offline_after_partial_playback_retries_a_capped_redirected_gap(self):
-        self.start()
+        self.start(capacity=len(self.origin.data))
         source = "/dispatch/warm.mp4"
         target = "/node/movie.mp4?token=one"
         self.origin.redirects[source] = target
@@ -540,7 +546,8 @@ clip.ts
         self.origin.requests.clear()
 
         # An offline whole-file request can abandon the same gap and fetch a
-        # single complete representation before returning any media bytes.
+        # single complete representation before returning any media bytes, even
+        # when capacity fits only one full copy alongside the pinned warm range.
         task = self.await_offline_task(source)
         self.assertEqual((task["state"], task["processed_bytes"]),
                          ("completed", len(self.origin.data)))
@@ -549,6 +556,39 @@ clip.ts
             ["bytes=40-199", None],
         )
         self.assertEqual(published.read_bytes(), self.origin.data)
+        self.assertEqual(list((self.cache / ".rpc").glob("*.part")), [])
+
+    def test_failed_capped_gap_fallback_preserves_warm_cache(self):
+        self.start(capacity=len(self.origin.data))
+        source = "/dispatch/warm-fail.mp4"
+        target = "/node/movie.mp4?token=one"
+        self.origin.redirects[source] = target
+        self.assertEqual(self.get("0-39", path=source)[2], self.origin.data[:40])
+        self.origin.range_caps[target] = 80
+        self.origin.fail_whole_path = target
+        self.origin.requests.clear()
+
+        task = self.await_offline_task(source)
+        self.assertEqual(task["state"], "failed")
+        self.assertEqual(
+            [span for method, path, span in self.origin.requests if method == "GET" and path == target],
+            ["bytes=40-199", None],
+        )
+        self.assertFalse((self.cache / "127.0.0.1" / "dispatch" / "warm-fail.mp4").exists())
+
+        # A truncated fallback response that fits within remaining headroom also
+        # leaves the cached prefix intact.
+        self.origin.fail_whole_path = None
+        self.origin.truncate = True
+        self.origin.requests.clear()
+        task = self.await_offline_task(source)
+        self.assertEqual(task["state"], "failed")
+        self.assertFalse((self.cache / "127.0.0.1" / "dispatch" / "warm-fail.mp4").exists())
+
+        self.origin.requests.clear()
+        self.origin.expired = True
+        self.assertEqual(self.get("0-39", path=source)[2], self.origin.data[:40])
+        self.assertEqual(self.origin.requests, [])
 
     def test_short_explicit_range_is_not_published_as_a_whole_file(self):
         self.start()

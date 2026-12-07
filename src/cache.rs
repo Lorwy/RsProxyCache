@@ -598,6 +598,23 @@ impl Cache {
     }
 
     fn reserve(self: &Arc<Self>, size: u64, version: &CacheVersion) -> Option<Reservation> {
+        self.reserve_with(size, version, false)
+    }
+
+    fn reserve_replacing_fragments(
+        self: &Arc<Self>,
+        size: u64,
+        version: &CacheVersion,
+    ) -> Option<Reservation> {
+        self.reserve_with(size, version, true)
+    }
+
+    fn reserve_with(
+        self: &Arc<Self>,
+        size: u64,
+        version: &CacheVersion,
+        replace_fragments: bool,
+    ) -> Option<Reservation> {
         if size == 0 || size > self.capacity {
             record_download_failure(DownloadCacheFailure::Capacity);
             return None;
@@ -606,12 +623,15 @@ impl Cache {
         if !self.refresh_index(&mut index) || !index.is_current(version) {
             return None;
         }
-        index
-            .reserve(self.capacity, size, Some(version))
-            .or_else(|| {
-                record_download_failure(DownloadCacheFailure::Capacity);
-                None
-            })?;
+        let reserved = if replace_fragments {
+            index.reserve_replacing_fragments(self.capacity, size, version)
+        } else {
+            index.reserve(self.capacity, size, Some(version))
+        };
+        reserved.or_else(|| {
+            record_download_failure(DownloadCacheFailure::Capacity);
+            None
+        })?;
         Some(Reservation {
             cache: self.clone(),
             size,
@@ -1105,9 +1125,34 @@ impl Index {
     }
 
     fn reserve(&mut self, capacity: u64, size: u64, version: Option<&CacheVersion>) -> Option<()> {
+        self.reserve_inner(capacity, size, version, false)
+    }
+
+    fn reserve_replacing_fragments(
+        &mut self,
+        capacity: u64,
+        size: u64,
+        version: &CacheVersion,
+    ) -> Option<()> {
+        self.reserve_inner(capacity, size, Some(version), true)
+    }
+
+    fn reserve_inner(
+        &mut self,
+        capacity: u64,
+        size: u64,
+        version: Option<&CacheVersion>,
+        replace_fragments: bool,
+    ) -> Option<()> {
         self.release_stale_reservations();
         let remaining = capacity.checked_sub(size.checked_add(self.reserved)?)?;
         self.evict(remaining);
+        if replace_fragments
+            && self.size > remaining
+            && let Some(version) = version
+        {
+            self.evict_own_fragments(&version.key, remaining);
+        }
         if self.size > remaining {
             return None;
         }
@@ -1120,6 +1165,30 @@ impl Index {
             tracked.1 += size;
         }
         Some(())
+    }
+
+    fn evict_own_fragments(&mut self, key: &str, capacity: u64) {
+        while self.size > capacity {
+            let Some(position) = self.entries.get(key).and_then(|entries| {
+                entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| {
+                        Arc::strong_count(entry) == 1 && entry.record.published.is_none()
+                    })
+                    .min_by_key(|(_, entry)| *entry.used.lock().unwrap())
+                    .map(|(position, _)| position)
+            }) else {
+                break;
+            };
+            let entries = self.entries.get_mut(key).unwrap();
+            let entry = entries.swap_remove(position);
+            if entries.is_empty() {
+                self.entries.remove(key);
+            }
+            self.size -= entry.size();
+            delete(&entry);
+        }
     }
 
     /// Return quota still held by writers whose representation has been
@@ -1415,7 +1484,7 @@ impl WholeWriter {
                 return None;
             }
             index
-                .reserve(cache.capacity, bytes.len() as u64, Some(&self.version))
+                .reserve_replacing_fragments(cache.capacity, bytes.len() as u64, &self.version)
                 .or_else(|| {
                     record_download_failure(DownloadCacheFailure::Capacity);
                     None
@@ -1482,7 +1551,11 @@ struct StagedInterval {
 
 impl StagedInterval {
     fn new(cache: &Arc<Cache>, span: Range<u64>, version: &CacheVersion) -> Option<Self> {
-        let reservation = cache.reserve(span.end - span.start, version)?;
+        let reservation = if span == (0..version.metadata.size) {
+            cache.reserve_replacing_fragments(span.end - span.start, version)?
+        } else {
+            cache.reserve(span.end - span.start, version)?
+        };
         let stage = cache
             .stage(version)
             .inspect_err(|error| {
