@@ -60,13 +60,21 @@ class Origin(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if requested is None and self.path == state.fail_whole_path:
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if state.expired:
             self.send_error(403)
             return
 
         if self.path in state.redirects:
+            target = state.redirects[self.path]
+            if callable(target):
+                target = target()
             self.send_response(302)
-            self.send_header("Location", state.redirects[self.path])
+            self.send_header("Location", target)
             self.end_headers()
             return
         content_type, data = state.resources.get(self.path, ("video/mp4", data))
@@ -76,6 +84,8 @@ class Origin(http.server.BaseHTTPRequestHandler):
             left, right = re.fullmatch(r"bytes=(\d*)-(\d*)", requested).groups()
             start = int(left) if left else max(0, total - int(right))
             end = min(total, int(right) + 1) if left and right else total
+            if self.path in state.range_caps:
+                end = min(end, start + state.range_caps[self.path])
             if start >= end:
                 self.send_response(416)
                 self.send_header("Content-Range", f"bytes */{total}")
@@ -140,11 +150,13 @@ class PlaybackTests(unittest.TestCase):
         origin.unsized = set()
         origin.resources = {}
         origin.redirects = {}
+        origin.range_caps = {}
         origin.requests = []
         origin.request_headers = []
         origin.transfers = []
         origin.transfer_lock = threading.Lock()
         origin.fail_range = None
+        origin.fail_whole_path = None
         origin.data = bytes(range(200))
         origin.etag = '"one"'
         origin.expired = origin.ignore_range = origin.truncate = False
@@ -160,7 +172,7 @@ class PlaybackTests(unittest.TestCase):
         self.addCleanup(self.stop)
 
     def start(self, capacity=1024, private=True, log_level="info", parallelism=2, queue_capacity=16,
-              origin_headers=None, scope=None, origin_hosts="127.0.0.1"):
+              origin_headers=None, scope=None, origin_hosts="127.0.0.1", redirect_asset_rules=None):
         self.proxy_log = Path(self.root) / "proxy.log"
         with self.proxy_log.open("wb") as log:
             self.proxy = subprocess.Popen(
@@ -171,6 +183,9 @@ class PlaybackTests(unittest.TestCase):
                      "RPC_CACHE_DIR": str(self.cache), "RPC_CACHE_BYTES": str(capacity),
                      "RPC_LOG_LEVEL": log_level,
                      "RPC_ORIGIN_HEADERS": json.dumps(origin_headers) if origin_headers is not None else "",
+                     "RPC_REDIRECT_ASSET_RULES": (
+                         json.dumps(redirect_asset_rules) if redirect_asset_rules is not None else ""
+                     ),
                      "RPC_CACHE_SCOPE": scope if scope is not None else "",
                      "RPC_DOWNLOAD_PARALLELISM": str(parallelism),
                      "RPC_DOWNLOAD_QUEUE_CAPACITY": str(queue_capacity)},
@@ -479,6 +494,257 @@ clip.ts
         self.assertEqual(self.get(path="/quota/whole.mp4")[2], self.origin.data)
         published = self.cache / "127.0.0.1" / "quota" / "whole.mp4"
         self.assertEqual(published.read_bytes(), self.origin.data)
+
+    def test_redirected_complete_206_publishes_at_exact_capacity(self):
+        data = bytes(range(256)) * 4097  # larger than the 1 MiB interval size
+        self.start(capacity=len(data))
+        source = "/dispatch/movie.mp4"
+        target = "/node/movie.mp4?token=one"
+        self.origin.redirects[source] = target
+        self.origin.resources[target] = ("video/mp4", data)
+
+        status, _, body = self.get(path=source)
+        self.assertEqual((status, body), (200, data))
+        self.assertIn(("GET", target, "bytes=0-"), self.origin.requests)
+        published = self.cache / "127.0.0.1" / "dispatch" / "movie.mp4"
+        self.assertEqual(published.read_bytes(), data)
+        self.assertEqual(list((self.cache / ".rpc").glob("*.part")), [])
+
+        self.stop()
+        self.start(capacity=len(data))
+        self.origin.requests.clear()
+        self.origin.expired = True
+        self.assertEqual(self.get("10-19", path=source)[2], data[10:20])
+        self.assertEqual(self.origin.requests, [])
+
+    def test_offline_redirected_capped_range_retries_as_one_whole_response(self):
+        self.start(capacity=len(self.origin.data))
+        source = "/dispatch/movie.mp4"
+        target = "/node/movie.mp4?token=one"
+        self.origin.redirects[source] = target
+        self.origin.range_caps[target] = 80
+        self.origin.etag = None
+        task = self.await_offline_task(source)
+        self.assertEqual((task["state"], task["processed_bytes"]),
+                         ("completed", len(self.origin.data)))
+        self.assertIn(("GET", target, "bytes=0-"), self.origin.requests)
+        self.assertIn(("GET", target, None), self.origin.requests)
+        published = self.cache / "127.0.0.1" / "dispatch" / "movie.mp4"
+        self.assertEqual(published.read_bytes(), self.origin.data)
+
+    def test_offline_after_partial_playback_retries_a_capped_redirected_gap(self):
+        self.start(capacity=len(self.origin.data))
+        source = "/dispatch/warm.mp4"
+        target = "/node/movie.mp4?token=one"
+        self.origin.redirects[source] = target
+        self.assertEqual(self.get("0-39", path=source)[2], self.origin.data[:40])
+        self.origin.range_caps[target] = 80
+        self.origin.requests.clear()
+
+        # Explicit ranges must not silently accept a short gap or retry a full GET.
+        self.assertEqual(self.get("0-199", path=source)[0], 502)
+        self.assertEqual(
+            [span for method, path, span in self.origin.requests if method == "GET" and path == target],
+            ["bytes=40-199"],
+        )
+        published = self.cache / "127.0.0.1" / "dispatch" / "warm.mp4"
+        self.assertFalse(published.exists())
+        self.origin.requests.clear()
+
+        # An offline whole-file request can abandon the same gap and fetch a
+        # single complete representation before returning any media bytes, even
+        # when capacity fits only one full copy alongside the pinned warm range.
+        task = self.await_offline_task(source)
+        self.assertEqual((task["state"], task["processed_bytes"]),
+                         ("completed", len(self.origin.data)))
+        self.assertEqual(
+            [span for method, path, span in self.origin.requests if method == "GET" and path == target],
+            ["bytes=40-199", None],
+        )
+        self.assertEqual(published.read_bytes(), self.origin.data)
+        self.assertEqual(list((self.cache / ".rpc").glob("*.part")), [])
+
+    def test_failed_capped_gap_fallback_preserves_warm_cache(self):
+        self.start(capacity=len(self.origin.data))
+        source = "/dispatch/warm-fail.mp4"
+        target = "/node/movie.mp4?token=one"
+        self.origin.redirects[source] = target
+        self.assertEqual(self.get("0-39", path=source)[2], self.origin.data[:40])
+        self.origin.range_caps[target] = 80
+        self.origin.fail_whole_path = target
+        self.origin.requests.clear()
+
+        task = self.await_offline_task(source)
+        self.assertEqual(task["state"], "failed")
+        self.assertEqual(
+            [span for method, path, span in self.origin.requests if method == "GET" and path == target],
+            ["bytes=40-199", None],
+        )
+        self.assertFalse((self.cache / "127.0.0.1" / "dispatch" / "warm-fail.mp4").exists())
+
+        # A truncated fallback response that fits within remaining headroom also
+        # leaves the cached prefix intact.
+        self.origin.fail_whole_path = None
+        self.origin.truncate = True
+        self.origin.requests.clear()
+        task = self.await_offline_task(source)
+        self.assertEqual(task["state"], "failed")
+        self.assertFalse((self.cache / "127.0.0.1" / "dispatch" / "warm-fail.mp4").exists())
+
+        self.origin.requests.clear()
+        self.origin.expired = True
+        self.assertEqual(self.get("0-39", path=source)[2], self.origin.data[:40])
+        self.assertEqual(self.origin.requests, [])
+
+    def test_short_explicit_range_is_not_published_as_a_whole_file(self):
+        self.start()
+        source = "/dispatch/movie.mp4"
+        target = "/node/movie.mp4?token=one"
+        self.origin.redirects[source] = target
+        self.origin.range_caps[target] = 80
+        self.assertEqual(self.get("0-99", path=source)[0], 502)
+        self.assertNotIn(("GET", target, None), self.origin.requests)
+        self.assertFalse((self.cache / "127.0.0.1" / "dispatch" / "movie.mp4").exists())
+
+    def test_default_redirect_targets_never_stitch_different_resources_with_same_etag(self):
+        self.start()
+        source = "/dispatch/isolated.mp4"
+        other = bytes(b ^ 0xFF for b in self.origin.data)
+        target_a = "/asset/a.mp4?rkey=1"
+        target_b = "/asset/b.mp4?rkey=2"
+        self.origin.resources[target_a] = ("video/mp4", self.origin.data)
+        self.origin.resources[target_b] = ("video/mp4", other)
+        self.origin.redirects[source] = target_a
+        self.assertEqual(self.get("0-99", path=source)[2], self.origin.data[:100])
+
+        # Without explicit redirect asset rules, distinct redirect targets with
+        # identical strong ETag, size, and Content-Type must never stitch.
+        self.origin.redirects[source] = target_b
+        self.assertEqual(self.get("0-199", path=source)[2], other)
+        published = self.cache / "127.0.0.1" / "dispatch" / "isolated.mp4"
+        self.assertEqual(published.read_bytes(), other)
+
+    def test_explicit_redirect_asset_rules_publish_same_asset_and_isolate_others(self):
+        rules = [{
+            "entryHosts": ["127.0.0.1"],
+            "targetHosts": ["127.0.0.1"],
+            "ignoreQuery": ["rkey"],
+        }]
+        self.start(redirect_asset_rules=rules)
+        source = "/dispatch/rotating.mp4"
+        targets = iter([
+            "/cdn/movie.mp4?rkey=1",
+            "/cdn/movie.mp4?rkey=2",
+            "/cdn/movie.mp4?rkey=3",
+        ])
+        self.origin.redirects[source] = lambda: next(targets)
+
+        self.assertEqual(self.get("0-1", path=source)[2], self.origin.data[:2])
+        self.assertEqual(self.get("0-99", path=source)[2], self.origin.data[:100])
+        self.assertEqual(self.get("100-199", path=source)[2], self.origin.data[100:])
+
+        published = self.cache / "127.0.0.1" / "dispatch" / "rotating.mp4"
+        self.assertEqual(published.read_bytes(), self.origin.data)
+        self.assertEqual(list((self.cache / ".rpc").glob("*.part")), [])
+
+        self.origin.requests.clear()
+        self.origin.expired = True
+        self.assertEqual(self.get("0-199", path=source)[2], self.origin.data)
+        self.assertEqual(self.origin.requests, [])
+        self.origin.expired = False
+
+        # Even with redirect asset rules configured, a different path or
+        # non-ignored query parameter with the exact same ETag and length must
+        # never stitch bytes across resources.
+        other = bytes(b ^ 0xFF for b in self.origin.data)
+        source_path = "/dispatch/different-path.mp4"
+        self.origin.resources["/cdn/a.mp4?rkey=1"] = ("video/mp4", self.origin.data)
+        self.origin.resources["/cdn/b.mp4?rkey=2"] = ("video/mp4", other)
+        self.origin.redirects[source_path] = "/cdn/a.mp4?rkey=1"
+        self.assertEqual(self.get("0-99", path=source_path)[2], self.origin.data[:100])
+        self.origin.redirects[source_path] = "/cdn/b.mp4?rkey=2"
+        self.assertEqual(self.get("0-199", path=source_path)[2], other)
+        self.assertEqual((self.cache / "127.0.0.1" / "dispatch" / "different-path.mp4").read_bytes(), other)
+
+        source_query = "/dispatch/different-query.mp4"
+        self.origin.resources["/cdn/v.mp4?v=0&rkey=1"] = ("video/mp4", self.origin.data)
+        self.origin.resources["/cdn/v.mp4?v=1&rkey=2"] = ("video/mp4", other)
+        self.origin.redirects[source_query] = "/cdn/v.mp4?v=0&rkey=1"
+        self.assertEqual(self.get("0-99", path=source_query)[2], self.origin.data[:100])
+        self.origin.redirects[source_query] = "/cdn/v.mp4?v=1&rkey=2"
+        self.assertEqual(self.get("0-199", path=source_query)[2], other)
+        self.assertEqual((self.cache / "127.0.0.1" / "dispatch" / "different-query.mp4").read_bytes(), other)
+
+        # Raw query encoding differences in non-ignored parameters must also stay isolated.
+        source_raw_q = "/dispatch/raw-query.mp4"
+        self.origin.resources["/cdn/v.mp4?v=a%2Fb&rkey=1"] = ("video/mp4", self.origin.data)
+        self.origin.resources["/cdn/v.mp4?v=a/b&rkey=2"] = ("video/mp4", other)
+        self.origin.redirects[source_raw_q] = "/cdn/v.mp4?v=a%2Fb&rkey=1"
+        self.assertEqual(self.get("0-99", path=source_raw_q)[2], self.origin.data[:100])
+        self.origin.redirects[source_raw_q] = "/cdn/v.mp4?v=a/b&rkey=2"
+        self.assertEqual(self.get("0-199", path=source_raw_q)[2], other)
+        self.assertEqual((self.cache / "127.0.0.1" / "dispatch" / "raw-query.mp4").read_bytes(), other)
+
+        # Distinct target ports with identical host, path, and strong ETag must not stitch.
+        other_origin = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.origin_handler)
+        self.addCleanup(other_origin.server_close)
+        threading.Thread(target=other_origin.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(other_origin.shutdown)
+        other_origin.unsized = set()
+        other_origin.resources = {"/cdn/port.mp4?rkey=2": ("video/mp4", other)}
+        other_origin.redirects = {}
+        other_origin.range_caps = {}
+        other_origin.requests = []
+        other_origin.request_headers = []
+        other_origin.transfers = []
+        other_origin.transfer_lock = threading.Lock()
+        other_origin.fail_range = None
+        other_origin.fail_whole_path = None
+        other_origin.data = other
+        other_origin.etag = self.origin.etag
+        other_origin.expired = other_origin.ignore_range = other_origin.truncate = False
+        other_origin.head_unsupported = False
+        other_origin.delay = 0
+        other_origin.block_range = other_origin.block_path = None
+        other_origin.pause_body_range = None
+        other_origin.hold_body_range = None
+        other_origin.body_pause_seconds = 5
+        other_origin.release_range = threading.Event()
+
+        source_port = "/dispatch/different-port.mp4"
+        self.origin.resources["/cdn/port.mp4?rkey=1"] = ("video/mp4", self.origin.data)
+        self.origin.redirects[source_port] = "/cdn/port.mp4?rkey=1"
+        self.assertEqual(self.get("0-99", path=source_port)[2], self.origin.data[:100])
+        self.origin.redirects[source_port] = f"http://127.0.0.1:{other_origin.server_port}/cdn/port.mp4?rkey=2"
+        self.assertEqual(self.get("0-199", path=source_port)[2], other)
+        self.assertEqual((self.cache / "127.0.0.1" / "dispatch" / "different-port.mp4").read_bytes(), other)
+
+        # Changing the rule contents across restart must not reuse persisted ranges
+        # recorded under the old rule at the same array index.
+        source_rule_change = "/dispatch/rule-change.mp4"
+        self.origin.resources["/cdn/rule.mp4?rkey=1"] = ("video/mp4", self.origin.data)
+        self.origin.redirects[source_rule_change] = "/cdn/rule.mp4?rkey=1"
+        self.assertEqual(self.get("0-99", path=source_rule_change)[2], self.origin.data[:100])
+        self.stop()
+        updated_rules = [{
+            "entryHosts": ["127.0.0.1"],
+            "targetHosts": ["127.0.0.1"],
+            "ignoreQuery": ["rkey", "extra"],
+        }]
+        self.start(redirect_asset_rules=updated_rules)
+        self.origin.resources["/cdn/rule.mp4?rkey=2"] = ("video/mp4", other)
+        self.origin.redirects[source_rule_change] = "/cdn/rule.mp4?rkey=2"
+        self.assertEqual(self.get("0-199", path=source_rule_change)[2], other)
+        self.assertEqual((self.cache / "127.0.0.1" / "dispatch" / "rule-change.mp4").read_bytes(), other)
+
+        # Without a strong ETag, even matching rules must not stitch across ranges.
+        source_no_etag = "/dispatch/no-etag.mp4"
+        self.origin.etag = None
+        self.origin.redirects[source_no_etag] = "/cdn/movie.mp4?rkey=1"
+        self.assertEqual(self.get("0-99", path=source_no_etag)[2], self.origin.data[:100])
+        self.origin.redirects[source_no_etag] = "/cdn/movie.mp4?rkey=2"
+        self.assertEqual(self.get("100-199", path=source_no_etag)[2], self.origin.data[100:])
+        self.assertFalse((self.cache / "127.0.0.1" / "dispatch" / "no-etag.mp4").exists())
 
     def test_fragmented_mp4_publishes_at_exact_publication_capacity(self):
         self.start(capacity=2 * len(self.origin.data))

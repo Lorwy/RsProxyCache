@@ -66,9 +66,18 @@ async fn main() -> Result<()> {
         bindings.is_empty() || !scope.is_empty(),
         "RPC_CACHE_SCOPE is required when RPC_ORIGIN_HEADERS is configured"
     );
+    let redirect_assets_config = setting("RPC_REDIRECT_ASSET_RULES", "");
+    let redirect_assets = if redirect_assets_config.trim().is_empty() {
+        Vec::new()
+    } else {
+        origin::Origin::parse_redirect_asset_rules(&redirect_assets_config)
+            .context("invalid RPC_REDIRECT_ASSET_RULES")?
+    };
     let origin_header_origins = bindings.len();
     let origin_hosts = hosts.len();
-    let origin = origin::Origin::new(hosts, allow_private)?.with_headers(bindings);
+    let origin = origin::Origin::new(hosts, allow_private)?
+        .with_headers(bindings)
+        .with_redirect_asset_rules(redirect_assets);
 
     let parallelism = setting("RPC_DOWNLOAD_PARALLELISM", "2")
         .parse()
