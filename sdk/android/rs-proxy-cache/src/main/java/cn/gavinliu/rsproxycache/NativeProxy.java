@@ -24,5 +24,9 @@ final class NativeProxy {
     static native long nativeOpenEventReader();
     static native String nativePollEventReader(long reader);
     static native void nativeCloseEventReader(long reader);
+    static native long nativeOpenLogReader(byte[] minimumLevel);
+    static native String nativePollLogReader(long reader);
+    static native void nativeCommitLogDelivery(long reader);
+    static native void nativeCloseLogReader(long reader);
     static native void close();
 }

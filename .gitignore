@@ -1,6 +1,9 @@
 # Rust build output and the default runtime cache
 /target/
 /cache/
+/sdk/ios/.xcframework-build.*/
+/sdk/ios/RsProxyCacheCore.xcframework/
+/sdk/ios/RsProxyCacheCore.xcframework.lock/
 
 # Python acceptance test artifacts
 __pycache__/

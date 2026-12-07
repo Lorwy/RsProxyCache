@@ -9,6 +9,7 @@ mod range;
 
 mod mobile;
 mod mobile_events;
+pub mod mobile_log;
 
 #[cfg(target_env = "ohos")]
 mod ohos_log;

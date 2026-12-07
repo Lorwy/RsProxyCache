@@ -12,6 +12,7 @@ use tokio::{net::TcpListener, runtime::Runtime, task::JoinHandle};
 use crate::{
     cache::Cache,
     events::{self, Failure},
+    mobile_log,
     origin::Origin,
     playback::Playback,
 };
@@ -26,6 +27,7 @@ struct Instance {
 }
 
 fn start(dir: PathBuf, capacity: u64, hosts: &str, headers: &str, scope: &str) -> Result<()> {
+    let _dispatch = mobile_log::enter();
     let mut instance = INSTANCE.lock().unwrap();
     ensure!(instance.is_none(), "proxy is already started");
     let hosts = Origin::parse_hosts(hosts).context("invalid source hosts")?;
@@ -43,6 +45,8 @@ fn start(dir: PathBuf, capacity: u64, hosts: &str, headers: &str, scope: &str) -
     let origin = Origin::new(hosts, false)?.with_headers(bindings);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .on_thread_start(mobile_log::enter_runtime_thread)
+        .on_thread_stop(mobile_log::leave_runtime_thread)
         .enable_all()
         .build()?;
     let listener = runtime.block_on(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
@@ -132,6 +136,7 @@ pub(crate) fn verify<'a>(key: &hmac::Key, path: &'a str) -> Option<&'a str> {
 }
 
 fn close() {
+    let _dispatch = mobile_log::enter();
     // Keep startup serialized until the previous runtime has released its cache.
     let mut instance = INSTANCE.lock().unwrap();
     drop(instance.take());
@@ -155,12 +160,11 @@ mod ffi {
             .into_raw()
     }
 
-    /// Opt-in acceptance logging (OHOS only). Installs the process-wide hilog
-    /// subscriber; never called by `rpc_start`, so default consumers get none.
+    /// Opt-in acceptance logging (OHOS only) from the proxy's scoped dispatcher.
     #[cfg(target_env = "ohos")]
     #[unsafe(no_mangle)]
     unsafe extern "C" fn rpc_ohos_enable_acceptance_log() {
-        crate::ohos_log::init();
+        crate::ohos_log::enable();
     }
 
     /// Starts the process-wide proxy. `headers` is an optional JSON object
@@ -210,6 +214,7 @@ mod ffi {
 
     #[unsafe(no_mangle)]
     unsafe extern "C" fn rpc_cache_status(source: *const c_char) -> *mut c_char {
+        let _dispatch = mobile_log::enter();
         let status = (|| {
             let source = unsafe { input(source) }.ok()?;
             let instance = INSTANCE.lock().unwrap();
@@ -229,6 +234,7 @@ mod ffi {
 
     #[unsafe(no_mangle)]
     unsafe extern "C" fn rpc_download_start(source: *const c_char, bandwidth: u64) -> *mut c_char {
+        let _dispatch = mobile_log::enter();
         let result = (|| -> Result<String> {
             let source = unsafe { input(source)? };
             let instance = INSTANCE.lock().unwrap();
@@ -246,6 +252,7 @@ mod ffi {
     }
 
     fn download_progress(source: &str, cancel: bool) -> Option<String> {
+        let _dispatch = mobile_log::enter();
         let instance = INSTANCE.lock().unwrap();
         let instance = instance.as_ref()?;
         let progress = instance.playback.download_progress(source, cancel)?;

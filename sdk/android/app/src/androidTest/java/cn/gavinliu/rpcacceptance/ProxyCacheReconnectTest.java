@@ -10,6 +10,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import cn.gavinliu.rsproxycache.IProxyCache;
 import cn.gavinliu.rsproxycache.IProxyCacheEvents;
+import cn.gavinliu.rsproxycache.IProxyCacheLogs;
 import cn.gavinliu.rsproxycache.ProxyCacheClient;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -104,6 +105,45 @@ public class ProxyCacheReconnectTest {
         }
     }
 
+    @Test public void logRestoreTransportFailureLeavesPlaybackAvailable() throws Exception {
+        Binding binding = new Binding();
+        Endpoint replacement = new Endpoint();
+        replacement.failNextLogRegistration = true;
+        replacement.playbackReadyWithoutEvents = true;
+        CountDownLatch reconnected = new CountDownLatch(1);
+        try (ProxyCacheClient client = new ProxyCacheClient(binding, reconnected::countDown)) {
+            binding.connect(new Endpoint(), false);
+            client.setLogListener(ProxyCacheClient.LogLevel.DEBUG, log -> {});
+            binding.connect(replacement, true);
+
+            assertTrue("A log-only transport error blocked reconnection",
+                    reconnected.await(5, TimeUnit.SECONDS));
+            assertEquals("ready", client.playbackUrl("source"));
+            assertNotNull(client.getLogSubscriptionError());
+            client.setLogListener(ProxyCacheClient.LogLevel.DEBUG, log -> {});
+            assertNull(client.getLogSubscriptionError());
+        }
+    }
+
+    @Test public void closeRetriesRejectedLogClearWhileAnotherClientKeepsServiceBound() throws Exception {
+        Binding ownerBinding = new Binding();
+        Binding otherBinding = new Binding();
+        Endpoint endpoint = new Endpoint();
+        try (ProxyCacheClient owner = new ProxyCacheClient(ownerBinding);
+                ProxyCacheClient other = new ProxyCacheClient(otherBinding)) {
+            ownerBinding.connect(endpoint, false);
+            otherBinding.connect(endpoint, false);
+            owner.setLogListener(ProxyCacheClient.LogLevel.DEBUG, log -> {});
+            endpoint.failNextLogClear = true;
+
+            owner.close();
+
+            assertTrue("The old log subscription still owns the service slot",
+                    endpoint.logCleared.await(5, TimeUnit.SECONDS));
+            other.setLogListener(ProxyCacheClient.LogLevel.DEBUG, log -> {});
+        }
+    }
+
     private static final class Binding extends ContextWrapper {
         private final ComponentName component;
         private ServiceConnection connection;
@@ -137,6 +177,11 @@ public class ProxyCacheReconnectTest {
         boolean disconnectOnRegister;
         boolean disconnectOnClear;
         private volatile boolean registered;
+        final CountDownLatch logCleared = new CountDownLatch(1);
+        boolean playbackReadyWithoutEvents;
+        volatile boolean failNextLogRegistration;
+        volatile boolean failNextLogClear;
+        private IProxyCacheLogs logOwner;
 
         @Override public String setEventListener(IProxyCacheEvents listener) throws DeadObjectException {
             registerEntered.countDown();
@@ -158,12 +203,36 @@ public class ProxyCacheReconnectTest {
             return null;
         }
 
-        @Override public String playbackUrl(String source) { return registered ? "ready" : "not registered"; }
+        @Override public String playbackUrl(String source) { return registered || playbackReadyWithoutEvents ? "ready" : "not registered"; }
         @Override public String startDownload(String source, long bandwidth) { return null; }
         @Override public String downloadProgress(String source) { return null; }
         @Override public String cancelDownload(String source) { return null; }
         @Override public String setMetricsIntervalMs(int intervalMs) { return null; }
         @Override public String cacheStatus(String source) { return null; }
         @Override public void acknowledgeEvent(IProxyCacheEvents listener, long deliveryId) {}
+        @Override public synchronized String setLogListener(String minimumLevel, IProxyCacheLogs listener)
+                throws DeadObjectException {
+            if (failNextLogRegistration) {
+                failNextLogRegistration = false;
+                throw new DeadObjectException();
+            }
+            if (logOwner != null) return "Log subscription already owned";
+            logOwner = listener;
+            return null;
+        }
+
+        @Override public synchronized String clearLogListener(IProxyCacheLogs listener)
+                throws DeadObjectException {
+            if (failNextLogClear) {
+                failNextLogClear = false;
+                throw new DeadObjectException();
+            }
+            if (logOwner == listener) {
+                logOwner = null;
+                logCleared.countDown();
+            }
+            return null;
+        }
+        @Override public void acknowledgeLog(IProxyCacheLogs listener, long deliveryId) {}
     }
 }

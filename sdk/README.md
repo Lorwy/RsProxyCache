@@ -1,5 +1,7 @@
 # RsProxyCache SDK
 
+[移动端 SDK 的日志接入与分发决策](../docs/adr/0012-mobile-sdk-distribution-and-logging.md)
+
 移动端 SDK 共用 Rust 的按需播放缓存，支持单文件 MP4 和 HLS 点播。Android 的播放器绑定同一个 App 私有 Service。iOS 和 HarmonyOS 在宿主进程内运行代理。请使用 App 私有缓存目录，并将所有重定向目标纳入源站白名单。`originHosts` 支持精确主机名、`*.example.com` 子域通配（不含裸域），或单独一个 `*` 放行全部主机。内嵌代理按实例校验播放地址的签名。具体语义见[主 README](../README.md#启动)。
 
 在后台线程进行代理启停。启动成功后才生成代理播放地址，并直接把返回值交给播放器。代理重启后用原始源地址重新生成地址。源地址和代理播放地址可能包含凭据，应避免写入日志。
@@ -20,7 +22,8 @@ Android 的监听器属于一个 `ProxyCacheClient` 绑定，由缓存进程采�
 
 | 平台 | 注册 | 注销 | 派发线程 |
 |---|---|---|---|
-| iOS | `rpc_set_event_callback(callback, context)` | `rpc_clear_event_callback(on_cleared, completion_context)` | SDK 专用线程 |
+| iOS CocoaPods | `client.setEventListener(_:callbackQueue:)` | `client.clearEventListener(completion:)` | 指定队列或 SDK 专用线程 |
+| iOS C 接口 | `rpc_set_event_callback(callback, context)` | `rpc_clear_event_callback(on_cleared, completion_context)` | SDK 专用线程 |
 | Android | `client.setEventListener(listener)` | `client.clearEventListener()` | 客户端 Binder 线程 |
 | HarmonyOS | `ProxyCache.setEventListener(listener)` | `ProxyCache.clearEventListener(onCleared)` | 注册监听的 ArkTS 环境 |
 
@@ -30,10 +33,11 @@ Android 同一时间只有一个绑定持有订阅，其余注册请求报错。
 主线程调用 `close()` 会在后台释放监听。需要等到释放后再注册时，从工作线程调用 `close()`
 或 `clearEventListener()`。缓存进程重连后，客户端先尝试恢复订阅，再放行等待中的调用。
 若恢复失败，可用 `getEventSubscriptionError()` 获取原因，然后重新注册。
-iOS 和 HarmonyOS 注销会丢弃排队事件，在途回调结束后才通知完成。收到完成通知后可替换监听器。
-iOS 如需留存事件 JSON，应在回调返回前复制。宿主管理回调 context，在注销完成后释放。
-iOS 注册返回非空错误字符串时，用 `rpc_free_string` 释放。没有监听器时，iOS 的
-注销完成回调可能同步执行。各端均可从监听回调发起注销，无需同步等待完成。
+iOS 和 HarmonyOS 注销会丢弃排队事件。使用 iOS C 接口、未指定队列的 iOS CocoaPods 回调或 HarmonyOS 回调时，
+注销完成通知会等待在途回调返回。指定 iOS 回调队列时，已开始的业务回调可在完成通知后继续运行。
+收到完成通知后可替换监听器。各端均可从监听回调发起注销，无需同步等待完成。
+iOS C 接口如需留存事件 JSON，应在回调返回前复制。宿主管理回调 context，在注销完成后释放。
+注册返回的错误字符串用 `rpc_free_string` 释放。没有监听器时，iOS 注销完成回调可能同步执行。
 HarmonyOS 要求在注册监听器的 ArkTS 环境中调用注销。从其他 Worker 调用时会抛出异常，
 也不会调用完成回调。
 Android 在回调返回并确认后发送下一条。HarmonyOS 每轮最多派发 32 条，两端空闲时每 25 ms 检查一次。
@@ -48,7 +52,8 @@ Android 在回调返回并确认后发送下一条。HarmonyOS 每轮最多派�
 
 收到 `event_gap` 后，可在后台用当前关注的源地址补查已发布缓存。Android 调用
 `client.cacheStatus(source)`，HarmonyOS 调用 `ProxyCache.cacheStatus(source)`，
-iOS 调用 `rpc_cache_status(source)` 并用 `rpc_free_string` 释放结果。三端返回 JSON，
+iOS CocoaPods 调用 `client.cacheStatus(for: source)`（Objective-C 为 `cacheStatusForSource:`），
+iOS C 接口调用 `rpc_cache_status(source)` 并用 `rpc_free_string` 释放结果。三端返回 JSON，
 `complete` 表示缓存是否完成，`sourceId` 可用于关联事件。查询不可用、源地址无效或不在白名单时返回空值。
 HLS 的完成状态取决于本地已发布播放列表及它引用的资源。`request_finished` 的范围是一次代理请求。
 
@@ -74,10 +79,30 @@ HLS 的完成状态取决于本地已发布播放列表及它引用的资源。`
 在响应头就绪前已记录的回源读体耗时。未读取回源响应体时，`originBodyElapsedMs` 为 `null`。
 默认每 1000 ms 汇总一次字节统计。
 Android 调用 `client.setMetricsIntervalMs(500)`，HarmonyOS 调用 `ProxyCache.setMetricsIntervalMs(500)`，
-iOS 调用 `rpc_set_metrics_interval_ms(500)`，可将新请求改为每 500 ms 汇总。传 1000 恢复默认值。
+iOS CocoaPods 调用 `client.setMetricsIntervalMs(500)`，iOS C 接口调用 `rpc_set_metrics_interval_ms(500)`。
+这会将新请求改为每 500 ms 汇总。传 1000 恢复默认值。
 iOS 和 HarmonyOS 的配置跨 `close` 保留，Android 的配置属于缓存进程并在重新连接后由客户端重新应用。
-正在处理的请求沿用开始时的周期。iOS 注册或配置返回的错误字符串
+正在处理的请求沿用开始时的周期。iOS C 接口注册或配置返回的错误字符串
 由调用方通过 `rpc_free_string` 释放。
+
+## 诊断日志
+
+要接收启动日志，请在启动代理前订阅。日志级别支持 `ERROR`、`WARN`、`INFO`、`DEBUG`，
+订阅级别包含该级别及更严重的日志。每个代理进程只允许一个日志监听器。
+
+| 平台 | 注册 | 注销 |
+|---|---|---|
+| iOS CocoaPods | `client.setLogListener(minimumLevel:callbackQueue:listener:)` | `client.clearLogListener(completion:)` |
+| iOS C 接口 | `rpc_set_log_callback(minimum_level, callback, context)` | `rpc_clear_log_callback(on_cleared, completion_context)` |
+| Android | `client.setLogListener(minimumLevel, listener)` | `client.clearLogListener()` |
+| HarmonyOS | `ProxyCache.setLogListener(minimumLevel, listener)` | `ProxyCache.clearLogListener(onCleared)` |
+
+日志是独立的 JSON 流。`version` 当前为 1，`timestampMs` 为 Unix 毫秒时间戳。
+其余字段包括 `level`、`tag`、`code`、`message`，以及可为空的
+`requestId`、`sourceUrl`、`url`、`host` 和 `errorCode`。队列积压时优先保留警告和错误，
+丢弃计数会附在随后交付的日志消息中。iOS 和 HarmonyOS 的日志注销时机与事件回调相同。
+Android 的注册与注销应在工作线程调用，日志在客户端 Binder 线程交付，
+Service 重连时会尝试恢复订阅。恢复失败的原因可通过 `getLogSubscriptionError()` 查询。
 
 ## Android
 
@@ -143,6 +168,16 @@ HLS 使用相同的 `source` 参数。可加 `--ez hls true` 显式设置 Media3
 
 执行 `:app:connectedDebugAndroidTest` 检查双进程绑定、最后解绑、代理进程重启，以及事件订阅的注册冲突、释放和跨进程派发。提供 instrumentation 参数 `-e origin <受控源站地址>` 可同时验收网络流量与回源字节统计。源站的 `/video.mp4` 应只收到一次 `bytes=4000-4031`（32 字节）；用支持 Range、强 ETag 的大文件作为 `/slow.mp4`，限速发送以模拟播放中途解绑，并检查源站在发送完整文件前断开。
 
+### Maven 制品
+
+在 `sdk/android` 下执行 `./gradlew :rs-proxy-cache:publishReleasePublicationToMavenLocal`
+可安装到本地 Maven 仓库。默认坐标为 `cn.gavinliu:rs-proxy-cache`，版本为 Cargo 版本加
+`-SNAPSHOT`。可通过 `-PrsProxyCacheGroupId` 和 `-PrsProxyCacheVersion` 指定发布坐标。
+
+发布到指定 Maven 仓库时，在 `publishReleasePublicationToDistributionRepository` 任务中
+传入 `-PrsProxyCacheRepositoryUrl`。需要认证的仓库使用环境变量 `MAVEN_USERNAME`
+和 `MAVEN_PASSWORD` 提供凭据。
+
 ## iOS
 
 用 Xcode 和对应的 Rust Apple targets 构建。
@@ -154,7 +189,7 @@ sh sdk/ios/verify-link.sh
 
 ### iOS 示例 App
 
-先在仓库根目录运行 `sh sdk/ios/build.sh` 生成 XCFramework，再用 Xcode 打开 [RsProxyCacheExample.xcodeproj](ios/RsProxyCacheExample.xcodeproj)。选择模拟器运行；真机运行需要在 Xcode 中配置自己的签名团队。示例使用 AVPlayer，可输入 HTTP(S) MP4 或 HLS 点播地址，额外域名以逗号分隔。点击 **Play through proxy** 起播，可通过播放器控件跳转；页面提供离线下载、进度查询、取消及缓存文件浏览。重新播放会关闭并重新启动进程内代理，离线任务会随代理关闭；播放器切到后台时暂停。
+示例工程使用 `sdk/ios/RsProxyCacheCore.xcframework`。更新 Rust 代码后，在仓库根目录运行 `sh sdk/ios/build.sh` 重新生成该产物，再用 Xcode 打开 [RsProxyCacheExample.xcodeproj](ios/RsProxyCacheExample.xcodeproj)。选择模拟器运行；真机运行需要在 Xcode 中配置自己的签名团队。示例使用 AVPlayer，可输入 HTTP(S) MP4 或 HLS 点播地址，额外域名以逗号分隔。点击 **Play through proxy** 起播，可通过播放器控件跳转；页面提供离线下载、进度查询、取消及缓存文件浏览。重新播放会关闭并重新启动进程内代理，离线任务会随代理关闭；播放器切到后台时暂停。
 
 模拟器无签名构建：
 
@@ -165,7 +200,17 @@ xcodebuild -project sdk/ios/RsProxyCacheExample.xcodeproj -scheme RsProxyCacheEx
 
 验证缓存复用时，使用同一源地址完整下载后，关闭模拟器网络并重新启动 App，重新输入相同地址播放、拖动。AES-128 HLS 的播放列表及密钥仍需回源；源站和所有跨域重定向、HLS 资源域名都要加入白名单。示例的缓存容量为 64 MiB，待下载资源须小于容量。页面展示的是本机缓存文件，包括内部索引；不应手动修改这些文件。
 
-将 `target/sdk/RsProxyCache.xcframework` 链接到 Swift 工程。最低版本为 iOS 15，支持 arm64 真机与 arm64、x86_64 模拟器。它是静态 XCFramework，在 Xcode 中选择 **Do Not Embed**。链接检查覆盖三个架构及播放、事件监听和离线缓存接口。
+### CocoaPods 接入
+
+宿主 Podfile 使用 `use_frameworks! :linkage => :dynamic`。
+
+使用本地检出的 SDK 时，在宿主 Podfile 中加入：
+
+```ruby
+pod 'RsProxyCache', :path => '../RsProxyCache'
+```
+
+Pod 提供动态 `RsProxyCache.framework`，由宿主 App 嵌入一份，Rust 静态库在 Framework 内部链接。最低版本为 iOS 15，支持 arm64 真机与 arm64、x86_64 模拟器。Objective-C 使用 `#import <RsProxyCache/RsProxyCache-Swift.h>` 访问 `RsProxyCacheClient.shared`。
 
 ```swift
 import Foundation
@@ -173,18 +218,18 @@ import RsProxyCache
 
 let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
     .appendingPathComponent("video")
-if let error = rpc_start(directory.path, 64 * 1024 * 1024, "media.example.com", nil, nil) {
-    let message = String(cString: error)
-    rpc_free_string(error)
-    // 由宿主处理 message。
-} else if let address = rpc_playback_url(sourceUrl) {
-    let playbackAddress = String(cString: address)
-    rpc_free_string(address)
-    // 将 playbackAddress 交给播放器。
-}
+let client = RsProxyCacheClient.shared
+try client.start(directory: directory.path, capacityBytes: 64 * 1024 * 1024,
+                 originHosts: ["media.example.com"])
+let playbackAddress = client.playbackUrl(for: sourceUrl)
 ```
 
-`rpc_playback_url` 返回空指针时，宿主可检查代理状态和源地址，并决定如何恢复。关闭代理时调用 `rpc_close()`。
+事件和日志监听均可指定回调队列。每个监听器最多有一条消息交给该队列执行，其余由 Rust 的有界队列管理。注销完成后可重新注册。指定队列上已开始执行的业务回调可以继续执行。仅使用 C 接口的工程可单独链接 `RsProxyCacheCore.xcframework`，并在 Xcode 选择 **Do Not Embed**。
+
+运行 `sh sdk/ios/prepare-release.sh 0.1.0 [DOWNLOAD_URL_BASE]` 可在 `target/sdk/ios-release/0.1.0` 生成二进制分发包 `RsProxyCache-0.1.0.zip`、`RsProxyCache-0.1.0.zip.sha256` 及带 `:http` 与 `:sha256` 的发布版 `RsProxyCache.podspec`。将 `.zip` 上传到 GitHub Releases（默认路径）或指定的 HTTP 制品库后，发布生成的 `RsProxyCache.podspec` 即可，源码仓库无需提交 `sdk/ios/RsProxyCacheCore.xcframework`。
+
+`client.playbackUrl(for:)` 返回空值时，宿主可检查代理状态和源地址。关闭代理时调用 `client.close()`。
+使用 C 接口时，对应函数为 `rpc_playback_url` 和 `rpc_close()`。
 
 ## HarmonyOS
 
@@ -219,7 +264,8 @@ AVPlayer 可直接播放 HLS；源地址没有 `.m3u8` 后缀时由代理按源�
 
 - Android：`ProxyCacheConfig(cacheDirectory, capacityBytes, originHosts, originHeaders, cacheScope)`，`originHeaders` 为 `Map<String, Map<String, String>>`（源站 → 请求头）；三参数构造函数使用空的回源请求头。
 - HarmonyOS：`ProxyCache.start(cacheDirectory, capacityBytes, originHosts, originHeaders?, cacheScope?)`，`originHeaders` 为 `Record<string, Record<string, string>>`。
-- iOS：`rpc_start` 第四个参数 `headers_json` 传按源站绑定的 JSON 对象字符串，例如 `"{\"https://media.example.com\":{\"Referer\":\"https://app.example/\"}}"`；传 `NULL` 表示不配置。第五个参数 `cache_scope` 传作用域标签。
+- iOS CocoaPods：`client.start(directory:capacityBytes:originHosts:originHeaders:cacheScope:)` 的 `originHeaders` 为 `[String: [String: String]]`。
+- iOS C 接口：`rpc_start` 的 `headers_json` 传按源站绑定的 JSON 对象字符串，例如 `{"https://media.example.com":{"Referer":"https://app.example/"}}`。传 `NULL` 表示省略，请求头作用域由 `cache_scope` 指定。
 
 `cacheScope` 是非敏感标签（例如账号标识）。非空作用域使用缓存根目录下的独立磁盘命名空间（`scoped/<作用域哈希>/`），缓存区间、整文件和已发布的离线内容都落在其中，与根目录布局和其他作用域互不可见，回滚到旧版 SDK 时旧加载器也看不到 scoped 数据。隔离以作用域标签为界：账号或授权范围变化（包括注销、移除凭据）时，宿主必须切换或清空 `cacheScope`，沿用原作用域不会自动失效，仍会命中旧凭据取回的内容；仅修改请求头配置也不会使同作用域的缓存失效。配置了请求头时必填。空作用域沿用根目录布局；无标记旧目录只能以空作用域继续复用。scoped 数据不会被旧版本自动清理，回收磁盘时手动删除对应命名空间目录。
 
@@ -232,12 +278,12 @@ AVPlayer 可直接播放 HLS；源地址没有 `.m3u8` 后缀时由代理按源�
 
 宿主可在用户点击下载时调用下列接口，对每个视频传入完整源地址。播放接口只随播放器请求回源。下载任务会复用同一份缓存并尝试补齐剩余字节。HLS 的 `bandwidth` 可指定带宽，传 0 让代理选择。
 
-| 操作 | Android | HarmonyOS | iOS |
-| --- | --- | --- | --- |
-| 发起 | `client.startDownload(source, bandwidth)` | `ProxyCache.startDownload(source, bandwidth)` | `rpc_download_start(source, bandwidth)` |
-| 查进度 | `client.downloadProgress(source)` | `ProxyCache.downloadProgress(source)` | `rpc_download_progress(source)` |
-| 取消 | `client.cancelDownload(source)` | `ProxyCache.cancelDownload(source)` | `rpc_download_cancel(source)` |
+| 操作 | Android | HarmonyOS | iOS CocoaPods | iOS C 接口 |
+| --- | --- | --- | --- | --- |
+| 发起 | `client.startDownload(source, bandwidth)` | `ProxyCache.startDownload(source, bandwidth)` | `client.startDownload(source:bandwidth:)` | `rpc_download_start(source, bandwidth)` |
+| 查进度 | `client.downloadProgress(source)` | `ProxyCache.downloadProgress(source)` | `client.downloadProgress(for:)` | `rpc_download_progress(source)` |
+| 取消 | `client.cancelDownload(source)` | `ProxyCache.cancelDownload(source)` | `client.cancelDownload(for:)` | `rpc_download_cancel(source)` |
 
 Android 下载方应持有自己的 `ProxyCacheClient` 绑定，在工作线程调用接口，任务完成或取消后释放。播放器退出后仍有下载方绑定时，显式任务可以继续。最后一个缓存客户端释放绑定时，服务关闭，在途任务随之终止。iOS 和 HarmonyOS 的显式任务随各自代理实例运行。
 
-批量下载时逐个提交视频。任务共用容量、并发数和队列上限，调用方根据返回的 JSON 状态查询或重试。iOS 调用方需用 `rpc_free_string` 释放返回字符串。状态字段见[独立服务离线下载](../README.md#独立服务离线下载)。
+批量下载时逐个提交视频。任务共用容量、并发数和队列上限，调用方根据返回的 JSON 状态查询或重试。iOS C 调用方需用 `rpc_free_string` 释放返回字符串。状态字段见[独立服务离线下载](../README.md#独立服务离线下载)。

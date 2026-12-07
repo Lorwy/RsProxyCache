@@ -2,16 +2,17 @@ import rpc from 'librsproxycache_napi.so';
 
 export type EventListener = (eventJson: string) => void;
 export type EventClearedListener = () => void;
+export type LogLevel = 'ERROR' | 'WARN' | 'INFO' | 'DEBUG';
+export type LogListener = (logJson: string) => void;
+export type LogClearedListener = () => void;
 
 /** Process-wide proxy. Perform startup and shutdown off the UI thread. */
 export class ProxyCache {
   private constructor() {}
 
   /**
-   * Opt-in acceptance logging (OHOS). Installs a process-wide DEBUG hilog
-   * subscriber (tag RpcProxy) so host-side acceptance can assert cache hits
-   * and origin fetches. Not called by start(); normal consumers get no
-   * global subscriber.
+   * Opt-in acceptance logging (OHOS). Sends the proxy's DEBUG logs and above
+   * to hilog (tag RpcProxy) alongside any registered log callback.
    */
   static enableAcceptanceLog(): void {
     rpc.enableAcceptanceLog();
@@ -67,6 +68,8 @@ export class ProxyCache {
 
   private static eventTimer: number | undefined;
   private static clearingEvents: boolean = false;
+  private static logTimer: number | undefined;
+  private static clearingLogs: boolean = false;
 
   /** Sets the reporting interval for new requests. Accepts 500 or 1000 ms. */
   static setMetricsIntervalMs(intervalMs: number): void {
@@ -117,6 +120,56 @@ export class ProxyCache {
       setTimeout(() => {
         rpc.closeEventReader();
         ProxyCache.clearingEvents = false;
+        if (onCleared !== undefined) {
+          onCleared();
+        }
+      }, 0);
+    } else if (onCleared !== undefined) {
+      setTimeout(() => onCleared(), 0);
+    }
+  }
+
+  /** Register before start if startup logs are needed. Callbacks run in this ArkTS environment. */
+  static setLogListener(minimumLevel: LogLevel, listener: LogListener): void {
+    if (ProxyCache.logTimer !== undefined || ProxyCache.clearingLogs) {
+      throw new Error('A log listener is already registered or clearing');
+    }
+    rpc.openLogReader(minimumLevel);
+    try {
+      const timer: number = setInterval(() => {
+        for (let i: number = 0; i < 32; i++) {
+          if (ProxyCache.clearingLogs || ProxyCache.logTimer !== timer) {
+            return;
+          }
+          const logJson: string | null = rpc.pollLogReader();
+          if (logJson === null) {
+            return;
+          }
+          try {
+            listener(logJson);
+          } catch (error) {
+            console.warn('RsProxyCache log listener threw an exception');
+          }
+        }
+      }, 25);
+      ProxyCache.logTimer = timer;
+    } catch (error) {
+      rpc.closeLogReader();
+      throw new Error('Could not start the log dispatcher');
+    }
+  }
+
+  /** Call from the registering ArkTS environment. Completion follows the current callback. */
+  static clearLogListener(onCleared?: LogClearedListener): void {
+    rpc.assertLogReaderOwner();
+    const timer: number | undefined = ProxyCache.logTimer;
+    if (timer !== undefined) {
+      ProxyCache.clearingLogs = true;
+      clearInterval(timer);
+      ProxyCache.logTimer = undefined;
+      setTimeout(() => {
+        rpc.closeLogReader();
+        ProxyCache.clearingLogs = false;
         if (onCleared !== undefined) {
           onCleared();
         }

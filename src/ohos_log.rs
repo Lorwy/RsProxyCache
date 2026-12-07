@@ -1,8 +1,7 @@
 //! OHOS-only, opt-in bridge from the core's `tracing` events to hilog, so
 //! acceptance runs can assert cache hits and origin fetches from the host.
-//! It is installed only when the app explicitly calls `enableAcceptanceLog`;
-//! the SDK never installs a global subscriber by default. Other targets keep
-//! their existing subscriber setup untouched.
+//! The app explicitly enables this sink with `enableAcceptanceLog`. It shares
+//! the mobile proxy's scoped dispatcher with the log callback.
 //!
 //! Printing goes through `rpc_hilog_print`, a fixed-signature wrapper defined
 //! in the N-API C bridge that calls the official variadic `OH_LOG_Print`
@@ -10,7 +9,16 @@
 //! the x86_64 SysV `%al` vector-register count is emitted correctly by the C
 //! compiler and the published .so keeps the minimum API 12.
 
-use std::{ffi::CString, io::Write, sync::Once};
+use std::{
+    ffi::CString,
+    io::Write,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use tracing::Subscriber;
+use tracing_subscriber::{Layer, filter::dynamic_filter_fn, registry::LookupSpan};
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" {
     fn rpc_hilog_print(tag: *const std::ffi::c_char, message: *const std::ffi::c_char);
@@ -57,14 +65,18 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for HilogMaker {
     }
 }
 
-pub(crate) fn init() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::level_filters::LevelFilter::DEBUG)
-            .with_ansi(false)
-            .with_writer(HilogMaker)
-            .finish();
-        let _ = tracing::subscriber::set_global_default(subscriber);
-    });
+pub(crate) fn enable() {
+    ENABLED.store(true, Ordering::Release);
+}
+
+pub(crate) fn layer<S>() -> impl Layer<S>
+where
+    S: Subscriber + for<'span> LookupSpan<'span>,
+{
+    tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(HilogMaker)
+        .with_filter(dynamic_filter_fn(|metadata, _| {
+            ENABLED.load(Ordering::Acquire) && *metadata.level() <= tracing::Level::DEBUG
+        }))
 }

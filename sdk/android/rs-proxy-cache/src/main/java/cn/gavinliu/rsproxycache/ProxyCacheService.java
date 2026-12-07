@@ -26,6 +26,11 @@ public final class ProxyCacheService extends Service {
         thread.setDaemon(true);
         return thread;
     });
+    private static final ScheduledExecutorService LOGS = Executors.newSingleThreadScheduledExecutor(task -> {
+        Thread thread = new Thread(task, "rsproxycache-logs");
+        thread.setDaemon(true);
+        return thread;
+    });
     private Endpoint endpoint;
 
     private final class Endpoint extends IProxyCache.Stub {
@@ -40,6 +45,12 @@ public final class ProxyCacheService extends Service {
         private long skippedEvents;
         private long skippedRequests;
         private long gapTimestamp;
+        private final RemoteCallbackList<IProxyCacheLogs> logCallbacks = new RemoteCallbackList<>();
+        private IProxyCacheLogs logOwner; // Only accessed on LOGS.
+        private long logReader;
+        private ScheduledFuture<?> logPump;
+        private long nextLogDeliveryId;
+        private long pendingLogDeliveryId;
 
         @Override public String playbackUrl(String source) {
             final byte[] encoded;
@@ -212,6 +223,117 @@ public final class ProxyCacheService extends Service {
             EVENTS.execute(this::stopEvents);
         }
 
+        @Override public String setLogListener(String minimumLevel, IProxyCacheLogs listener) {
+            if (listener == null) return "A log listener is required";
+            if (minimumLevel == null) return "minimumLevel is required";
+            final byte[] encodedLevel;
+            try {
+                encodedLevel = NativeProxy.utf8(minimumLevel);
+            } catch (IllegalArgumentException invalid) {
+                return "Invalid minimumLevel";
+            }
+            return updateLogs(() -> {
+                if (detached) return "Proxy connection closed";
+                if (logCallbacks.getRegisteredCallbackCount() != 0)
+                    return "A log listener is already registered";
+                stopLogs();
+                if (!logCallbacks.register(listener)) return "Log listener is unavailable";
+                logOwner = listener;
+                logReader = NativeProxy.nativeOpenLogReader(encodedLevel);
+                if (logReader == 0) {
+                    stopLogs();
+                    return "Invalid minimumLevel or log subscription unavailable";
+                }
+                logPump = LOGS.scheduleWithFixedDelay(this::pumpLogs, 25, 25, TimeUnit.MILLISECONDS);
+                return null;
+            }, () -> clearLogs(listener));
+        }
+
+        @Override public String clearLogListener(IProxyCacheLogs listener) {
+            return updateLogs(() -> {
+                clearLogs(listener);
+                return null;
+            }, null);
+        }
+
+        @Override public void acknowledgeLog(IProxyCacheLogs listener, long deliveryId) {
+            LOGS.execute(() -> {
+                if (deliveryId != 0 && pendingLogDeliveryId == deliveryId && ownsLogs(listener)) {
+                    NativeProxy.nativeCommitLogDelivery(logReader);
+                    pendingLogDeliveryId = 0;
+                    pumpLogs();
+                }
+            });
+        }
+
+        private String updateLogs(Callable<String> change, Runnable onFailure) {
+            Future<String> pending = LOGS.submit(change);
+            try {
+                return pending.get(5, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                rollbackLogRegistration(pending, onFailure);
+                return "Interrupted while updating the log subscription";
+            } catch (ExecutionException | TimeoutException busy) {
+                rollbackLogRegistration(pending, onFailure);
+                return "Log subscription is busy";
+            }
+        }
+
+        private void rollbackLogRegistration(Future<String> pending, Runnable rollback) {
+            if (rollback != null) {
+                pending.cancel(false);
+                LOGS.execute(rollback);
+            }
+        }
+
+        private void clearLogs(IProxyCacheLogs listener) {
+            if (ownsLogs(listener)) stopLogs();
+        }
+
+        private boolean ownsLogs(IProxyCacheLogs listener) {
+            return logOwner != null && listener != null && logOwner.asBinder().equals(listener.asBinder());
+        }
+
+        private void stopLogs() {
+            if (logOwner != null) {
+                logCallbacks.unregister(logOwner);
+                logOwner = null;
+            }
+            if (logPump != null) {
+                logPump.cancel(false);
+                logPump = null;
+            }
+            if (logReader != 0) {
+                NativeProxy.nativeCloseLogReader(logReader);
+                logReader = 0;
+            }
+            pendingLogDeliveryId = 0;
+        }
+
+        private void pumpLogs() {
+            if (detached || logCallbacks.getRegisteredCallbackCount() == 0) {
+                stopLogs();
+                return;
+            }
+            if (pendingLogDeliveryId != 0) return;
+            String log = NativeProxy.nativePollLogReader(logReader);
+            if (log == null) return;
+            long deliveryId = ++nextLogDeliveryId;
+            try {
+                logOwner.onLog(deliveryId, log);
+                pendingLogDeliveryId = deliveryId;
+            } catch (RemoteException undelivered) {
+                if (!logOwner.asBinder().isBinderAlive()) {
+                    stopLogs();
+                }
+            }
+        }
+
+        void closeLogs() {
+            LOGS.execute(this::stopLogs);
+        }
+
         private String requireSource(String result) {
             if (result == null) throw new IllegalArgumentException("Proxy unavailable or source invalid or disallowed");
             return result;
@@ -259,6 +381,7 @@ public final class ProxyCacheService extends Service {
         if (old.detached) return;
         old.detached = true;
         old.closeEvents();
+        old.closeLogs();
         WORKER.execute(() -> {
             if (old.activeConfig != null) {
                 NativeProxy.close();

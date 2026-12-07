@@ -30,6 +30,15 @@ public final class ProxyCacheClient implements AutoCloseable {
         void onEvent(String eventJson);
     }
 
+    public enum LogLevel {
+        ERROR, WARN, INFO, DEBUG
+    }
+
+    /** Receives versioned JSON logs on a Binder thread of the client process. */
+    public interface LogListener {
+        void onLog(String logJson);
+    }
+
     private final class EventBridge extends IProxyCacheEvents.Stub {
         private final AtomicReference<EventListener> listener;
         private final IProxyCache service;
@@ -67,6 +76,58 @@ public final class ProxyCacheClient implements AutoCloseable {
         }
     }
 
+    private final class LogBridge extends IProxyCacheLogs.Stub {
+        private final AtomicReference<LogListener> listener;
+        private final IProxyCache service;
+
+        LogBridge(IProxyCache service, LogListener listener) {
+            this.service = service;
+            this.listener = new AtomicReference<>(listener);
+        }
+
+        void deactivate() {
+            listener.set(null);
+        }
+
+        void release() {
+            if (!service.asBinder().isBinderAlive()) return;
+            try {
+                String error = service.clearLogListener(this);
+                // A service timeout still leaves the clear queued.
+                if (error != null) Log.w("RsProxyCache", "Could not confirm log subscription release: " + error);
+            } catch (RemoteException undelivered) {
+                // The transaction can fail before the service receives it.
+                // Retry the original token, even after the client has unbound.
+                EVENT_WORKER.schedule(this::release, 100, TimeUnit.MILLISECONDS);
+            } catch (RuntimeException failure) {
+                Log.w("RsProxyCache", "Could not release the log subscription", failure);
+            }
+        }
+
+        @Override public void onLog(long deliveryId, String logJson) {
+            LogListener current = listener.get();
+            if (current == null || closed) return;
+            try {
+                current.onLog(logJson);
+            } catch (RuntimeException error) {
+                Log.w("RsProxyCache", "Log listener threw an exception", error);
+            } finally {
+                acknowledge(deliveryId);
+            }
+        }
+
+        private void acknowledge(long deliveryId) {
+            if (closed || listener.get() == null) return;
+            try {
+                service.acknowledgeLog(this, deliveryId);
+            } catch (RemoteException undelivered) {
+                if (service.asBinder().isBinderAlive()) {
+                    EVENT_WORKER.schedule(() -> acknowledge(deliveryId), 100, TimeUnit.MILLISECONDS);
+                }
+            }
+        }
+    }
+
     private final Context context;
     private final ReconnectListener listener;
     private IProxyCache remote;
@@ -79,6 +140,11 @@ public final class ProxyCacheClient implements AutoCloseable {
     private volatile EventListener requestedEventListener; // Writes are guarded by eventLock.
     private Integer metricsIntervalMs;
     private volatile String eventSubscriptionError;
+    private final Object logLock = new Object();
+    private volatile LogBridge logBridge; // Writes are guarded by logLock.
+    private volatile LogListener requestedLogListener; // Writes are guarded by logLock.
+    private volatile String requestedLogLevel; // Writes are guarded by logLock.
+    private volatile String logSubscriptionError;
 
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
@@ -232,6 +298,69 @@ public final class ProxyCacheClient implements AutoCloseable {
         return eventSubscriptionError;
     }
 
+    /** Worker thread only. One log listener per client; the subscription survives reconnection. */
+    public void setLogListener(LogLevel minimumLevel, LogListener listener) {
+        Objects.requireNonNull(minimumLevel, "minimumLevel");
+        setLogListener(minimumLevel.name(), listener);
+    }
+
+    /** Worker thread only. minimumLevel accepts ERROR, WARN, INFO, or DEBUG. */
+    public void setLogListener(String minimumLevel, LogListener listener) {
+        Objects.requireNonNull(minimumLevel, "minimumLevel");
+        Objects.requireNonNull(listener, "listener");
+        IProxyCache service = awaitService();
+        synchronized (logLock) {
+            if (logBridge != null) throw new IllegalStateException("A log listener is already registered");
+            LogBridge bridge = new LogBridge(service, listener);
+            synchronized (this) {
+                if (closed) throw new IllegalStateException("Cache client closed");
+                if (remote != service) throw new IllegalStateException("Cache service disconnected");
+                logBridge = bridge;
+            }
+            try {
+                requireEventSuccess(callRemote(service, current -> current.setLogListener(minimumLevel, bridge)));
+                requestedLogListener = listener;
+                requestedLogLevel = minimumLevel;
+                logSubscriptionError = null;
+            } catch (RuntimeException failure) {
+                bridge.deactivate();
+                logBridge = null;
+                throw failure;
+            }
+        }
+    }
+
+    /** Worker thread only. Suppresses queued callbacks and detaches the log listener. */
+    public void clearLogListener() {
+        requireWorkerThread();
+        synchronized (logLock) {
+            requestedLogListener = null;
+            requestedLogLevel = null;
+            LogBridge bridge = logBridge;
+            if (bridge == null) {
+                logSubscriptionError = null;
+                return;
+            }
+            bridge.deactivate();
+            IProxyCache service;
+            synchronized (this) {
+                service = remote == bridge.service || reconnecting == bridge.service
+                        ? bridge.service : null;
+            }
+            // The service keeps an enqueued clear even if waiting for it times out.
+            String error = service == null ? null
+                    : callRemote(service, current -> current.clearLogListener(bridge));
+            logBridge = null;
+            logSubscriptionError = null;
+            requireEventSuccess(error);
+        }
+    }
+
+    /** Returns the last automatic log subscription restore error, or null. */
+    public String getLogSubscriptionError() {
+        return logSubscriptionError;
+    }
+
     private static void requireEventSuccess(String error) {
         if (error != null) throw new IllegalStateException(error);
     }
@@ -250,6 +379,7 @@ public final class ProxyCacheClient implements AutoCloseable {
                 Log.w("RsProxyCache", "Could not restore the metrics interval", disconnected);
             }
             if (!restoreEventListener(service)) return;
+            if (!restoreLogListener(service)) return;
             synchronized (this) {
                 if (closed || reconnecting != service) return;
                 reconnecting = null;
@@ -293,6 +423,42 @@ public final class ProxyCacheClient implements AutoCloseable {
             }
             Log.w("RsProxyCache", "Could not restore the event subscription", failure);
             return true;
+        }
+    }
+
+    private boolean restoreLogListener(IProxyCache service) {
+        synchronized (logLock) {
+            LogBridge previous = logBridge;
+            if (previous != null) previous.deactivate();
+            LogListener requested = requestedLogListener;
+            String level = requestedLogLevel;
+            if (requested == null || level == null) {
+                logBridge = null;
+                return true;
+            }
+            LogBridge restored = new LogBridge(service, requested);
+            logBridge = restored;
+            try {
+                requireEventSuccess(service.setLogListener(level, restored));
+                logSubscriptionError = null;
+                return true;
+            } catch (RuntimeException | RemoteException failure) {
+                restored.deactivate();
+                logBridge = null;
+                if (failure instanceof RemoteException && service.asBinder().isBinderAlive()) {
+                    EVENT_WORKER.execute(restored::release);
+                }
+                synchronized (this) {
+                    if (closed || reconnecting != service || !service.asBinder().isBinderAlive()) return false;
+                    // A live Binder can reject a transaction without another connection callback.
+                    requestedLogListener = null;
+                    requestedLogLevel = null;
+                    logSubscriptionError = failure.getMessage() == null
+                            ? "Could not restore the log subscription" : failure.getMessage();
+                }
+                Log.w("RsProxyCache", "Could not restore the log subscription", failure);
+                return true;
+            }
         }
     }
 
@@ -349,7 +515,8 @@ public final class ProxyCacheClient implements AutoCloseable {
             metricsIntervalMs = null;
             shouldUnbind = bound;
             bound = false;
-            hasEvents = eventBridge != null || requestedEventListener != null;
+            hasEvents = eventBridge != null || requestedEventListener != null
+                    || logBridge != null || requestedLogListener != null;
             notifyAll();
         }
         if (!hasEvents) {
@@ -370,13 +537,25 @@ public final class ProxyCacheClient implements AutoCloseable {
                 if (bridge != null) {
                     bridge.deactivate();
                     if (bridge.service.asBinder().isBinderAlive()) {
-                        String error = bridge.service.clearEventListener(bridge);
-                        if (error != null) Log.w("RsProxyCache", "Could not release the event subscription: " + error);
+                        try {
+                            String error = bridge.service.clearEventListener(bridge);
+                            if (error != null) Log.w("RsProxyCache", "Could not release the event subscription: " + error);
+                        } catch (RemoteException | RuntimeException failure) {
+                            Log.w("RsProxyCache", "Could not release the event subscription", failure);
+                        }
                     }
                 }
             }
-        } catch (RemoteException disconnected) {
-            Log.w("RsProxyCache", "Cache service disconnected while releasing the listener", disconnected);
+            synchronized (logLock) {
+                requestedLogListener = null;
+                requestedLogLevel = null;
+                LogBridge bridge = logBridge;
+                logBridge = null;
+                if (bridge != null) {
+                    bridge.deactivate();
+                    bridge.release();
+                }
+            }
         } finally {
             if (shouldUnbind) context.unbindService(connection);
         }

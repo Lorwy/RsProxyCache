@@ -20,9 +20,14 @@ extern void *rpc_open_event_reader(void);
 extern char *rpc_poll_event_reader(void *);
 extern void rpc_close_event_reader(void *);
 extern bool rpc_event_reader_can_clear(const void *);
+extern void *rpc_open_log_reader(const char *);
+extern char *rpc_poll_log_reader(void *);
+extern void rpc_close_log_reader(void *);
+extern bool rpc_log_reader_can_clear(const void *);
 
 typedef struct {
     void *reader;
+    void *log_reader;
 } EventBridge;
 
 /* Fixed-signature hilog wrapper for the Rust acceptance log bridge. Calling
@@ -244,7 +249,58 @@ static napi_value close_event_reader(napi_env env, napi_callback_info info) {
 static void free_event_bridge(void *data) {
     EventBridge *bridge = data;
     if (bridge->reader) rpc_close_event_reader(bridge->reader);
+    if (bridge->log_reader) rpc_close_log_reader(bridge->log_reader);
     free(bridge);
+}
+
+static napi_value open_log_reader(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    void *data = NULL;
+    napi_get_cb_info(env, info, &argc, args, NULL, &data);
+    EventBridge *bridge = data;
+    char *level = argc == 1 ? utf8_arg(env, args[0]) : NULL;
+    if (!level) {
+        napi_throw_type_error(env, NULL, "minimumLevel must be a string");
+        return NULL;
+    }
+    void *reader = bridge && !bridge->log_reader ? rpc_open_log_reader(level) : NULL;
+    free(level);
+    if (!reader) {
+        napi_throw_error(env, NULL, "invalid minimumLevel or a log listener is already registered");
+        return NULL;
+    }
+    bridge->log_reader = reader;
+    napi_value result = NULL;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
+static napi_value poll_log_reader(napi_env env, napi_callback_info info) {
+    EventBridge *bridge = event_bridge(env, info);
+    return string_or_null(env, bridge && bridge->log_reader ? rpc_poll_log_reader(bridge->log_reader) : NULL);
+}
+
+static napi_value assert_log_reader_owner(napi_env env, napi_callback_info info) {
+    EventBridge *bridge = event_bridge(env, info);
+    if (!rpc_log_reader_can_clear(bridge ? bridge->log_reader : NULL)) {
+        napi_throw_error(env, NULL, "clearLogListener must run in the ArkTS environment that registered it");
+        return NULL;
+    }
+    napi_value result = NULL;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
+static napi_value close_log_reader(napi_env env, napi_callback_info info) {
+    EventBridge *bridge = event_bridge(env, info);
+    if (bridge && bridge->log_reader) {
+        rpc_close_log_reader(bridge->log_reader);
+        bridge->log_reader = NULL;
+    }
+    napi_value result = NULL;
+    napi_get_undefined(env, &result);
+    return result;
 }
 
 static napi_value init(napi_env env, napi_value exports) {
@@ -261,6 +317,10 @@ static napi_value init(napi_env env, napi_value exports) {
         {"cacheStatus", NULL, cache_status, NULL, NULL, NULL, napi_default, NULL},
         {"closeEventReader", NULL, close_event_reader, NULL, NULL, NULL, napi_default, bridge},
         {"assertEventReaderOwner", NULL, assert_event_reader_owner, NULL, NULL, NULL, napi_default, bridge},
+        {"openLogReader", NULL, open_log_reader, NULL, NULL, NULL, napi_default, bridge},
+        {"pollLogReader", NULL, poll_log_reader, NULL, NULL, NULL, napi_default, bridge},
+        {"closeLogReader", NULL, close_log_reader, NULL, NULL, NULL, napi_default, bridge},
+        {"assertLogReaderOwner", NULL, assert_log_reader_owner, NULL, NULL, NULL, napi_default, bridge},
         {"start", NULL, start, NULL, NULL, NULL, napi_default, NULL},
         {"playbackUrl", NULL, playback_url, NULL, NULL, NULL, napi_default, NULL},
         {"downloadStart", NULL, download_start, NULL, NULL, NULL, napi_default, NULL},
