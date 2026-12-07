@@ -224,7 +224,17 @@ try client.start(directory: directory.path, capacityBytes: 64 * 1024 * 1024,
 let playbackAddress = client.playbackUrl(for: sourceUrl)
 ```
 
-事件和日志监听均可指定回调队列。每个监听器最多有一条消息交给该队列执行，其余由 Rust 的有界队列管理。注销完成后可重新注册。指定队列上已开始执行的业务回调可以继续执行。仅使用 C 接口的工程可单独链接 `RsProxyCacheCore.xcframework`，并在 Xcode 选择 **Do Not Embed**。
+事件和日志监听均可指定回调队列。每个监听器最多有一条消息交给该队列执行，其余由 Rust 的有界队列管理。注销完成后可重新注册。指定队列上已开始执行的业务回调可以继续执行。仅使用 C 接口的工程可单独链接 `sdk/ios/RsProxyCacheCore.xcframework`，并在 Xcode 选择 **Do Not Embed**。
+
+### 从旧版 C XCFramework 迁移
+
+对于此前未采用 CocoaPods、直接消费 `sh sdk/ios/build.sh` 产物的旧工程，本次属于破坏性迁移：
+
+- **默认输出路径变更**：由 `target/sdk/RsProxyCache.xcframework` 改为 `sdk/ios/RsProxyCacheCore.xcframework`。
+- **Clang 模块名变更**：由 `RsProxyCache` 改为 `RsProxyCacheCore`（静态库仍选 **Do Not Embed**）：
+  - Swift 工程需将 `import RsProxyCache` 改为 `import RsProxyCacheCore`；
+  - Objective-C 工程需将 `#import <RsProxyCache/RsProxyCache.h>` 改为 `#import <RsProxyCacheCore/RsProxyCache.h>`。
+- **迁移到 CocoaPods 动态库封装**：若改用 CocoaPods 接入，宿主 `Podfile` 使用 `use_frameworks! :linkage => :dynamic`，Swift 继续 `import RsProxyCache`（Objective-C 用 `#import <RsProxyCache/RsProxyCache-Swift.h>`），通过 `RsProxyCacheClient.shared` 调用高层接口，不再直接依赖 C 符号。
 
 运行 `sh sdk/ios/prepare-release.sh 0.1.0 [DOWNLOAD_URL_BASE]` 可在 `target/sdk/ios-release/0.1.0` 生成二进制分发包 `RsProxyCache-0.1.0.zip`、`RsProxyCache-0.1.0.zip.sha256` 及带 `:http` 与 `:sha256` 的发布版 `RsProxyCache.podspec`。将 `.zip` 上传到 GitHub Releases（默认路径）或指定的 HTTP 制品库后，发布生成的 `RsProxyCache.podspec` 即可，源码仓库无需提交 `sdk/ios/RsProxyCacheCore.xcframework`。
 
