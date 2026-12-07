@@ -103,6 +103,19 @@ pub struct OriginHeaders {
     headers: HeaderMap,
 }
 
+/// Explicit opt-in rule allowing redirected responses from a known entry host
+/// to share one verifiable cache target across rotating CDN target hosts and
+/// ephemeral dispatch query parameters.
+///
+/// The canonical asset identity still binds the rule, scheme, final URL path,
+/// and all non-ignored query parameters; changing the path or any other query
+/// parameter produces a distinct target even when ETag and size match.
+pub struct RedirectAssetRule {
+    entry_hosts: HostRules,
+    target_hosts: HostRules,
+    ignore_query: HashSet<String>,
+}
+
 /// Origin host allowlist rules: exact hosts, leftmost-label wildcards
 /// (`*.example.com` matches subdomains at any depth on dot boundaries, not
 /// the apex), or a standalone `*` allowing every host. Rules only decide
@@ -144,6 +157,7 @@ pub struct Origin {
     hosts: HostRules,
     allow_private: bool,
     headers: Vec<OriginHeaders>,
+    redirect_assets: Vec<RedirectAssetRule>,
     tls: TlsConnector,
 }
 
@@ -208,6 +222,7 @@ impl Origin {
             hosts,
             allow_private,
             headers: Vec::new(),
+            redirect_assets: Vec::new(),
             tls: TlsConnector::from(Arc::new(tls)),
         }
     }
@@ -280,6 +295,103 @@ impl Origin {
         self
     }
 
+    /// Parses a JSON array of explicit redirect asset rules (`RPC_REDIRECT_ASSET_RULES`):
+    /// `[{"entryHosts": ["entry.example.com"], "targetHosts": ["*.cdn.example"], "ignoreQuery": ["token"]}]`.
+    /// Wildcard `*` is rejected for both `entryHosts` and `targetHosts`.
+    pub fn parse_redirect_asset_rules(json: &str) -> Result<Vec<RedirectAssetRule>> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields, rename_all = "camelCase")]
+        struct RawRule {
+            entry_hosts: Vec<String>,
+            target_hosts: Vec<String>,
+            #[serde(default)]
+            ignore_query: Vec<String>,
+        }
+
+        let raw: Vec<RawRule> = serde_json::from_str(json)
+            .context("redirect asset rules must be a JSON array of rule objects")?;
+        let mut rules = Vec::with_capacity(raw.len());
+        for item in raw {
+            ensure!(
+                !item.entry_hosts.is_empty(),
+                "redirect asset rule entryHosts must not be empty"
+            );
+            ensure!(
+                !item.target_hosts.is_empty(),
+                "redirect asset rule targetHosts must not be empty"
+            );
+            let entry_hosts = Self::parse_hosts(&item.entry_hosts.join(","))
+                .context("invalid redirect asset rule entryHosts")?;
+            ensure!(
+                !entry_hosts.is_any(),
+                "redirect asset rule entryHosts must not use *"
+            );
+            let target_hosts = Self::parse_hosts(&item.target_hosts.join(","))
+                .context("invalid redirect asset rule targetHosts")?;
+            ensure!(
+                !target_hosts.is_any(),
+                "redirect asset rule targetHosts must not use *"
+            );
+            let mut ignore_query = HashSet::with_capacity(item.ignore_query.len());
+            for name in item.ignore_query {
+                ensure!(
+                    !name.is_empty(),
+                    "redirect asset rule ignoreQuery must not contain empty names"
+                );
+                ignore_query.insert(name);
+            }
+            rules.push(RedirectAssetRule {
+                entry_hosts,
+                target_hosts,
+                ignore_query,
+            });
+        }
+        Ok(rules)
+    }
+
+    /// Enables explicit redirect asset normalization rules. Unmatched requests
+    /// keep strict full-URL target isolation.
+    pub fn with_redirect_asset_rules(mut self, rules: Vec<RedirectAssetRule>) -> Self {
+        self.redirect_assets = rules;
+        self
+    }
+
+    fn final_target(
+        &self,
+        entry_host: &str,
+        final_url: &str,
+        final_uri: &Uri,
+        redirected: bool,
+    ) -> String {
+        if !redirected || self.redirect_assets.is_empty() {
+            return crate::cache::key(final_url);
+        }
+        let Ok(target_host) = host(final_uri).map(str::to_ascii_lowercase) else {
+            return crate::cache::key(final_url);
+        };
+        let Some((index, rule)) = self.redirect_assets.iter().enumerate().find(|(_, rule)| {
+            rule.entry_hosts.allows(entry_host) && rule.target_hosts.allows(&target_host)
+        }) else {
+            return crate::cache::key(final_url);
+        };
+        let Ok(parsed) = url::Url::parse(final_url) else {
+            return crate::cache::key(final_url);
+        };
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        for (name, value) in parsed.query_pairs() {
+            if !rule.ignore_query.contains(name.as_ref()) {
+                query.append_pair(&name, &value);
+            }
+        }
+        let canonical = format!(
+            "redirect-asset\0{index}\0{}\0{}\0{}",
+            parsed.scheme(),
+            parsed.path(),
+            query.finish()
+        );
+        crate::cache::key(&canonical)
+    }
+
     fn headers_for(&self, uri: &Uri) -> Option<&HeaderMap> {
         if uri.scheme_str() != Some("https") {
             return None;
@@ -344,6 +456,7 @@ impl Origin {
         method: Method,
         range: Option<&str>,
     ) -> Result<Response<Incoming>> {
+        let entry_host = host(&self.validate(source)?).map(str::to_ascii_lowercase)?;
         let mut source = source.to_owned();
         for hop in 0..=5 {
             let started = Instant::now();
@@ -375,9 +488,8 @@ impl Origin {
                 tracing::debug!(status, hop, range, elapsed_ms, "origin response headers");
             }
             if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-                response
-                    .extensions_mut()
-                    .insert(FinalTarget(crate::cache::key(&source)));
+                let target = self.final_target(&entry_host, &source, &uri, hop > 0);
+                response.extensions_mut().insert(FinalTarget(target));
                 response.extensions_mut().insert(FinalUrl(source));
                 return Ok(response);
             }
@@ -886,5 +998,71 @@ mod tests {
         assert_eq!(other.len(), 1);
         assert_eq!(other[0].0, "/final");
         assert!(other[0].1.get("cookie").is_none());
+    }
+
+    #[test]
+    fn redirect_asset_rules_reject_wildcards_and_normalize_only_matching_targets() {
+        assert!(
+            Origin::parse_redirect_asset_rules(
+                r#"[{"entryHosts":["*"],"targetHosts":["*.cdn.example"]}]"#
+            )
+            .is_err()
+        );
+        assert!(
+            Origin::parse_redirect_asset_rules(
+                r#"[{"entryHosts":["entry.example"],"targetHosts":["*"]}]"#
+            )
+            .is_err()
+        );
+        assert!(
+            Origin::parse_redirect_asset_rules(
+                r#"[{"entryHosts":["entry.example"],"targetHosts":["*.cdn.example"],"ignoreQuery":[""]}]"#
+            )
+            .is_err()
+        );
+
+        let rules = Origin::parse_redirect_asset_rules(
+            r#"[{"entryHosts":["entry.example"],"targetHosts":["*.cdn.example"],"ignoreQuery":["rkey"]}]"#,
+        )
+        .unwrap();
+        let origin = Origin::new(Origin::parse_hosts("*").unwrap(), false)
+            .unwrap()
+            .with_redirect_asset_rules(rules);
+
+        let node_a = "https://node-a.cdn.example:8889/entry.example/v.mp4?rkey=111";
+        let node_b = "https://node-b.cdn.example:8889/entry.example/v.mp4?rkey=222";
+        let diff_path = "https://node-b.cdn.example:8889/entry.example/other.mp4?rkey=222";
+        let diff_query = "https://node-b.cdn.example:8889/entry.example/v.mp4?v=2&rkey=222";
+        let other_host = "https://node-c.other.example/entry.example/v.mp4?rkey=222";
+
+        let target = |entry: &str, url: &str, redirected: bool| {
+            let uri: Uri = url.parse().unwrap();
+            origin.final_target(entry, url, &uri, redirected)
+        };
+
+        assert_eq!(
+            target("entry.example", node_a, true),
+            target("entry.example", node_b, true)
+        );
+        assert_ne!(
+            target("entry.example", node_a, true),
+            target("entry.example", diff_path, true)
+        );
+        assert_ne!(
+            target("entry.example", node_a, true),
+            target("entry.example", diff_query, true)
+        );
+        assert_ne!(
+            target("entry.example", node_a, true),
+            target("entry.example", other_host, true)
+        );
+        assert_ne!(
+            target("other.example", node_a, true),
+            target("other.example", node_b, true)
+        );
+        assert_ne!(
+            target("entry.example", node_a, false),
+            target("entry.example", node_b, false)
+        );
     }
 }

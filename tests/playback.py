@@ -172,7 +172,7 @@ class PlaybackTests(unittest.TestCase):
         self.addCleanup(self.stop)
 
     def start(self, capacity=1024, private=True, log_level="info", parallelism=2, queue_capacity=16,
-              origin_headers=None, scope=None, origin_hosts="127.0.0.1"):
+              origin_headers=None, scope=None, origin_hosts="127.0.0.1", redirect_asset_rules=None):
         self.proxy_log = Path(self.root) / "proxy.log"
         with self.proxy_log.open("wb") as log:
             self.proxy = subprocess.Popen(
@@ -183,6 +183,9 @@ class PlaybackTests(unittest.TestCase):
                      "RPC_CACHE_DIR": str(self.cache), "RPC_CACHE_BYTES": str(capacity),
                      "RPC_LOG_LEVEL": log_level,
                      "RPC_ORIGIN_HEADERS": json.dumps(origin_headers) if origin_headers is not None else "",
+                     "RPC_REDIRECT_ASSET_RULES": (
+                         json.dumps(redirect_asset_rules) if redirect_asset_rules is not None else ""
+                     ),
                      "RPC_CACHE_SCOPE": scope if scope is not None else "",
                      "RPC_DOWNLOAD_PARALLELISM": str(parallelism),
                      "RPC_DOWNLOAD_QUEUE_CAPACITY": str(queue_capacity)},
@@ -603,13 +606,36 @@ clip.ts
         self.assertNotIn(("GET", target, None), self.origin.requests)
         self.assertFalse((self.cache / "127.0.0.1" / "dispatch" / "movie.mp4").exists())
 
-    def test_rotating_redirect_targets_with_same_strong_etag_publish_complete_mp4(self):
+    def test_default_redirect_targets_never_stitch_different_resources_with_same_etag(self):
         self.start()
+        source = "/dispatch/isolated.mp4"
+        other = bytes(b ^ 0xFF for b in self.origin.data)
+        target_a = "/asset/a.mp4?rkey=1"
+        target_b = "/asset/b.mp4?rkey=2"
+        self.origin.resources[target_a] = ("video/mp4", self.origin.data)
+        self.origin.resources[target_b] = ("video/mp4", other)
+        self.origin.redirects[source] = target_a
+        self.assertEqual(self.get("0-99", path=source)[2], self.origin.data[:100])
+
+        # Without explicit redirect asset rules, distinct redirect targets with
+        # identical strong ETag, size, and Content-Type must never stitch.
+        self.origin.redirects[source] = target_b
+        self.assertEqual(self.get("0-199", path=source)[2], other)
+        published = self.cache / "127.0.0.1" / "dispatch" / "isolated.mp4"
+        self.assertEqual(published.read_bytes(), other)
+
+    def test_explicit_redirect_asset_rules_publish_same_asset_and_isolate_others(self):
+        rules = [{
+            "entryHosts": ["127.0.0.1"],
+            "targetHosts": ["127.0.0.1"],
+            "ignoreQuery": ["rkey"],
+        }]
+        self.start(redirect_asset_rules=rules)
         source = "/dispatch/rotating.mp4"
         targets = iter([
-            "/node-a/movie.mp4?rkey=1",
-            "/node-b/movie.mp4?rkey=2",
-            "/node-c/movie.mp4?rkey=3",
+            "/cdn/movie.mp4?rkey=1",
+            "/cdn/movie.mp4?rkey=2",
+            "/cdn/movie.mp4?rkey=3",
         ])
         self.origin.redirects[source] = lambda: next(targets)
 
@@ -625,33 +651,37 @@ clip.ts
         self.origin.expired = True
         self.assertEqual(self.get("0-199", path=source)[2], self.origin.data)
         self.assertEqual(self.origin.requests, [])
+        self.origin.expired = False
 
-    def test_rotating_redirect_targets_respect_etag_changes_and_missing_etag(self):
-        self.start()
-        source = "/dispatch/versioned.mp4"
-        replacement = bytes(b ^ 0xFF for b in self.origin.data)
-        target_v1 = "/node-a/movie.mp4?rkey=1"
-        target_v2 = "/node-b/movie.mp4?rkey=2"
-        self.origin.resources[target_v1] = ("video/mp4", self.origin.data)
-        self.origin.resources[target_v2] = ("video/mp4", replacement)
-        self.origin.redirects[source] = target_v1
-        self.assertEqual(self.get("0-99", path=source)[2], self.origin.data[:100])
+        # Even with redirect asset rules configured, a different path or
+        # non-ignored query parameter with the exact same ETag and length must
+        # never stitch bytes across resources.
+        other = bytes(b ^ 0xFF for b in self.origin.data)
+        source_path = "/dispatch/different-path.mp4"
+        self.origin.resources["/cdn/a.mp4?rkey=1"] = ("video/mp4", self.origin.data)
+        self.origin.resources["/cdn/b.mp4?rkey=2"] = ("video/mp4", other)
+        self.origin.redirects[source_path] = "/cdn/a.mp4?rkey=1"
+        self.assertEqual(self.get("0-99", path=source_path)[2], self.origin.data[:100])
+        self.origin.redirects[source_path] = "/cdn/b.mp4?rkey=2"
+        self.assertEqual(self.get("0-199", path=source_path)[2], other)
+        self.assertEqual((self.cache / "127.0.0.1" / "dispatch" / "different-path.mp4").read_bytes(), other)
 
-        # Changing the strong ETag across redirect targets must invalidate the
-        # old prefix rather than stitching bytes from different versions.
-        self.origin.redirects[source] = target_v2
-        self.origin.etag = '"two"'
-        self.assertEqual(self.get("0-199", path=source)[2], replacement)
-        published = self.cache / "127.0.0.1" / "dispatch" / "versioned.mp4"
-        self.assertEqual(published.read_bytes(), replacement)
+        source_query = "/dispatch/different-query.mp4"
+        self.origin.resources["/cdn/v.mp4?v=0&rkey=1"] = ("video/mp4", self.origin.data)
+        self.origin.resources["/cdn/v.mp4?v=1&rkey=2"] = ("video/mp4", other)
+        self.origin.redirects[source_query] = "/cdn/v.mp4?v=0&rkey=1"
+        self.assertEqual(self.get("0-99", path=source_query)[2], self.origin.data[:100])
+        self.origin.redirects[source_query] = "/cdn/v.mp4?v=1&rkey=2"
+        self.assertEqual(self.get("0-199", path=source_query)[2], other)
+        self.assertEqual((self.cache / "127.0.0.1" / "dispatch" / "different-query.mp4").read_bytes(), other)
 
-        # Without a strong ETag, rotating redirect targets must not stitch.
+        # Without a strong ETag, even matching rules must not stitch across ranges.
         source_no_etag = "/dispatch/no-etag.mp4"
         self.origin.etag = None
-        self.origin.redirects[source_no_etag] = target_v1
+        self.origin.redirects[source_no_etag] = "/cdn/movie.mp4?rkey=1"
         self.assertEqual(self.get("0-99", path=source_no_etag)[2], self.origin.data[:100])
-        self.origin.redirects[source_no_etag] = target_v2
-        self.assertEqual(self.get("100-199", path=source_no_etag)[2], replacement[100:])
+        self.origin.redirects[source_no_etag] = "/cdn/movie.mp4?rkey=2"
+        self.assertEqual(self.get("100-199", path=source_no_etag)[2], self.origin.data[100:])
         self.assertFalse((self.cache / "127.0.0.1" / "dispatch" / "no-etag.mp4").exists())
 
     def test_fragmented_mp4_publishes_at_exact_publication_capacity(self):
