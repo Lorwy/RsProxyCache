@@ -284,6 +284,9 @@ jobs:
       - build-harmony
     if: needs.resolve.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
+    concurrency:
+      group: sdk-release-${{ needs.resolve.outputs.tag }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -351,7 +354,6 @@ jobs:
               echo "::error::Release ${TAG} already exists and is published. Refusing to overwrite published release assets."
               exit 1
             fi
-            gh release upload "$TAG" release-assets/* --clobber
           else
             if ! grep -qi "release not found" "$release_err"; then
               cat "$release_err" >&2
@@ -359,15 +361,21 @@ jobs:
               exit 1
             fi
             rm -f "$release_err"
-            args=(
+            create_args=(
               "$TAG"
-              release-assets/*
+              --draft
               --target "$COMMIT_SHA"
               --title "RsProxyCache $TAG"
               --generate-notes
             )
             if [ "$IS_PRERELEASE" = "true" ]; then
-              args+=(--prerelease)
+              create_args+=(--prerelease)
             fi
-            gh release create "${args[@]}"
+            gh release create "${create_args[@]}"
           fi
+
+          gh release upload "$TAG" release-assets/* --clobber
+          gh release edit "$TAG" \
+            --draft=false \
+            --target "$COMMIT_SHA" \
+            --prerelease="$IS_PRERELEASE"
