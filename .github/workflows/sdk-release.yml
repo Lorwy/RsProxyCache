@@ -1,0 +1,285 @@
+name: SDK Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version in MAJOR.MINOR.PATCH format (e.g. 0.1.0)'
+        required: true
+        type: string
+      publish_release:
+        description: 'Create or update a GitHub Release with the built SDK artifacts'
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: 'Mark the GitHub Release as a prerelease'
+        required: false
+        default: false
+        type: boolean
+      ios_download_url_base:
+        description: 'Optional override for iOS Podspec archive download base URL (defaults to this repo GitHub Release URL)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      ios_download_url_base: ${{ steps.meta.outputs.ios_download_url_base }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_IOS_URL_BASE: ${{ inputs.ios_download_url_base }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+            version="${tag#v}"
+            should_publish="true"
+            is_prerelease="false"
+          else
+            version="${INPUT_VERSION#v}"
+            tag="v${version}"
+            should_publish="${INPUT_PUBLISH:-true}"
+            is_prerelease="${INPUT_PRERELEASE:-false}"
+          fi
+
+          if ! printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Version must be in MAJOR.MINOR.PATCH format, got: $version"
+            exit 1
+          fi
+
+          if [ -n "$INPUT_IOS_URL_BASE" ]; then
+            ios_url_base="${INPUT_IOS_URL_BASE%/}"
+          else
+            ios_url_base="https://github.com/${REPO}/releases/download/${tag}"
+          fi
+
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "ios_download_url_base=$ios_url_base"
+            echo "should_publish=$should_publish"
+            echo "is_prerelease=$is_prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+  build-android:
+    needs: resolve
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: Install Android SDK 36 and NDK 28.2.13676358
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Build Android AAR and Maven publication
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          rm -rf target/sdk/android-maven-repo target/sdk/android-release
+          sdk/android/gradlew -p sdk/android \
+            :rs-proxy-cache:publishReleasePublicationToDistributionRepository \
+            -PrsProxyCacheVersion="$VERSION" \
+            -PrsProxyCacheRepositoryUrl="file://$PWD/target/sdk/android-maven-repo"
+
+          mkdir -p target/sdk/android-release
+          pub_dir="target/sdk/android-maven-repo/cn/gavinliu/rs-proxy-cache/$VERSION"
+          cp "$pub_dir/rs-proxy-cache-$VERSION.aar" target/sdk/android-release/
+          cp "$pub_dir/rs-proxy-cache-$VERSION-sources.jar" target/sdk/android-release/
+          cp "$pub_dir/rs-proxy-cache-$VERSION.pom" target/sdk/android-release/
+          (
+            cd target/sdk/android-release
+            sha256sum "rs-proxy-cache-$VERSION.aar" > "rs-proxy-cache-$VERSION.aar.sha256"
+          )
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-sdk-${{ needs.resolve.outputs.version }}
+          path: target/sdk/android-release/*
+          if-no-files-found: error
+
+  build-ios:
+    needs: resolve
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+
+      - name: Build and verify iOS release archive
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          IOS_DOWNLOAD_URL_BASE: ${{ needs.resolve.outputs.ios_download_url_base }}
+        run: |
+          rm -rf "target/sdk/ios-release/$VERSION"
+          sh sdk/ios/prepare-release.sh "$VERSION" "$IOS_DOWNLOAD_URL_BASE"
+
+      - name: Upload iOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-sdk-${{ needs.resolve.outputs.version }}
+          path: target/sdk/ios-release/${{ needs.resolve.outputs.version }}/*
+          if-no-files-found: error
+
+  build-harmony:
+    needs: resolve
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-ohos,x86_64-unknown-linux-ohos
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: harmony
+
+      - name: Setup HarmonyOS Command Line Tools
+        uses: ErBWs/setup-ohos@v2
+        with:
+          cache: true
+
+      - name: Build HarmonyOS HAR
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          rm -rf target/sdk/harmony-release
+          OHOS_NATIVE_HOME="$HOS_SDK_HOME/default/openharmony/native"
+          sh sdk/harmony/rs-proxy-cache/build-native.sh \
+            "$PWD/sdk/harmony/rs-proxy-cache/libs" \
+            "$OHOS_NATIVE_HOME"
+
+          sed -i "s/version: '[^']*'/version: '$VERSION'/" sdk/harmony/rs-proxy-cache/oh-package.json5
+
+          export DEVECO_SDK_HOME="$HOS_SDK_HOME"
+          (
+            cd sdk/harmony
+            hvigorw --mode module -p module=rs_proxy_cache@default \
+              -p product=default -p buildMode=release assembleHar --no-daemon
+          )
+
+          mkdir -p target/sdk/harmony-release
+          cp sdk/harmony/rs-proxy-cache/build/default/outputs/default/rs_proxy_cache.har \
+            "target/sdk/harmony-release/rs-proxy-cache-$VERSION.har"
+          (
+            cd target/sdk/harmony-release
+            sha256sum "rs-proxy-cache-$VERSION.har" > "rs-proxy-cache-$VERSION.har.sha256"
+          )
+
+      - name: Upload HarmonyOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: harmony-sdk-${{ needs.resolve.outputs.version }}
+          path: target/sdk/harmony-release/*
+          if-no-files-found: error
+
+  release:
+    needs:
+      - resolve
+      - build-android
+      - build-ios
+      - build-harmony
+    if: needs.resolve.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Android artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: android-sdk-${{ needs.resolve.outputs.version }}
+          path: release-assets
+
+      - name: Download iOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ios-sdk-${{ needs.resolve.outputs.version }}
+          path: release-assets
+
+      - name: Download HarmonyOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: harmony-sdk-${{ needs.resolve.outputs.version }}
+          path: release-assets
+
+      - name: Generate combined checksums
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          ls -la
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          IS_PRERELEASE: ${{ needs.resolve.outputs.is_prerelease }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            args=(
+              "$TAG"
+              release-assets/*
+              --target "$COMMIT_SHA"
+              --title "RsProxyCache $TAG"
+              --generate-notes
+            )
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            gh release create "${args[@]}"
+          fi
